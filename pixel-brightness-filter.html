@@ -119,6 +119,8 @@
     .uniformity .compare-image { display:flex; gap:7px; align-items:center; padding:8px; border:1px solid var(--line); border-radius:10px; max-width:100%; }
     .uniformity .compare-image button { max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .uniformity .compare-image button[aria-pressed="true"] { border-color:var(--blue); background:#eaf5ff; }
+    .uniformity .compare-image .remove-image { min-height:34px; padding:5px 9px; font-size:14px; color:#a5322b; }
+    .uniformity .compare-image .remove-image:hover { background:#fff0ee; border-color:#d88077; }
     .uniformity .compare-swatch { width:18px; height:4px; flex-shrink:0; }
     .uniformity .compare-table-wrap { overflow:auto; margin-top:18px; }
     .uniformity .compare-table { width:100%; border-collapse:collapse; font-size:14px; }
@@ -625,6 +627,7 @@ window.addEventListener('pageshow',event=>{if(event.persisted)for(const p of pan
 const uniform={width:0,height:0,roi:null,worker:null,ready:false,id:0,generation:0,drag:null};
 const rowProfile={id:0,start:0,end:0,result:null,bounds:null,drag:null};
 const uniformImages=[];let activeUniformImage=null,uniformImportQueue=Promise.resolve();
+let nextUniformColor=0,uniformSelectionSnapshot=null;
 const compareColors=['#1686e8','#de462e','#16865a','#8b4cc4','#bd7700','#008b99','#d43d82','#596579'];
 let selectionMode='roi';
 const uq=id=>document.getElementById(id),uview=uq('uniformView'),ucanvas=uq('uniformCanvas');
@@ -653,7 +656,8 @@ function fullUniformRegion() {
 async function loadUniformFile(file) {
   if(!file)return;
   if(!supported(file)){clearUniformMetrics('请选择 TIFF、PNG、JPEG、WebP、BMP、GIF 或 AVIF 图片。');return;}
-  const previousRoi=uniform.roi?{...uniform.roi}:null,previousRows=[rowProfile.start,rowProfile.end],previousSize=[uniform.width,uniform.height];
+  const previousRoi=uniform.roi?{...uniform.roi}:uniformSelectionSnapshot?.roi||null,previousRows=uniform.roi?[rowProfile.start,rowProfile.end]:uniformSelectionSnapshot?.rows||[0,0],previousSize=uniform.roi?[uniform.width,uniform.height]:uniformSelectionSnapshot?.size||[0,0];
+  uniformSelectionSnapshot=previousRoi?{roi:{...previousRoi},rows:[...previousRows],size:[...previousSize]}:null;
   const generation=++uniform.generation;uniform.id++;uniform.ready=false;uniform.drag=null;
   rowProfile.id++;rowProfile.result=null;uq('rowProfileFields').disabled=true;uq('rowBand').hidden=true;uq('rowProfileCanvas').hidden=true;uq('rowProfileStatus').textContent='正在读取图片…';uq('rowProfilePoint').textContent='';
   rowProfile.drag=null;
@@ -814,12 +818,27 @@ function renderUniformImages() {
     const swatch=document.createElement('span');swatch.className='compare-swatch';swatch.style.background=item.color;
     const button=document.createElement('button');button.type='button';button.textContent=item.file.name;button.title=`${item.file.name} · ${item.width} × ${item.height}`;button.setAttribute('aria-pressed',String(item===activeUniformImage));
     button.onclick=async()=>{if(item===activeUniformImage)return;activeUniformImage=item;renderUniformImages();await loadUniformFile(item.file);};
-    wrap.append(check,swatch,button);list.append(wrap);
+    const remove=document.createElement('button');remove.type='button';remove.className='remove-image';remove.textContent='删除';remove.setAttribute('aria-label',`删除 ${item.file.name}`);remove.title='从当前分析列表移除图片';remove.onclick=()=>removeUniformImage(item);
+    wrap.append(check,swatch,button,remove);list.append(wrap);
   }
 }
+async function removeUniformImage(item) {
+  const index=uniformImages.indexOf(item);if(index<0)return;
+  uniformImages.splice(index,1);item.removed=true;item.ready=false;item.worker.onmessage=null;item.worker.onerror=null;item.worker.terminate();item.metric=null;item.profile=null;
+  const wasActive=item===activeUniformImage;
+  if(wasActive)activeUniformImage=uniformImages[Math.min(index,uniformImages.length-1)]||null;
+  if(!uniformImages.length){
+    uniform.generation++;uniform.id++;uniform.ready=false;uniform.worker?.terminate();uniform.worker=null;uniform.roi=null;uniform.width=uniform.height=0;uniform.drag=null;uniformSelectionSnapshot=null;
+    rowProfile.drag=null;rowProfile.start=rowProfile.end=0;invalidateProfile('请增加图片后绘制曲线。');uq('rowStart').value=uq('rowEnd').value=0;
+    clearUniformMetrics('图片列表已清空，请增加图片。');uq('uniformFields').disabled=true;uq('rowProfileFields').disabled=true;
+    ucanvas.width=ucanvas.height=1;ucanvas.hidden=true;uq('uniformEmpty').hidden=false;uq('uniformBox').hidden=true;uview.classList.remove('has-image');uview.style.removeProperty('aspect-ratio');uq('uniformMeta').textContent='尚未导入图片。';
+  }
+  renderUniformImages();renderCompareMetrics();uq('uniformImportStatus').textContent=`已删除 ${item.file.name}，当前 ${uniformImages.length} 张图片。`;
+  if(wasActive&&activeUniformImage)await loadUniformFile(activeUniformImage.file);else drawRowProfile();
+}
 function renderCompareMetrics() {
-  if(!uniformImages.length)return;
   const body=uq('compareMetricRows');body.replaceChildren();
+  if(!uniformImages.length){uq('compareMetricRegion').textContent='导入图片后按统一选区计算，勾选曲线不影响指标列表。';return;}
   if(uniform.roi){const r=uniform.roi;uq('compareMetricRegion').textContent=`所有图片统一使用区域 (${r.x0}, ${r.y0}) 至 (${r.x1}, ${r.y1})。`;}
   const value=v=>v===null||!Number.isFinite(v)?'无法计算':formatValue(v),percent=v=>v===null||!Number.isFinite(v)?'无法计算':formatValue(v*100)+'%';
   for(const item of uniformImages){const row=document.createElement('tr'),m=item.metric;
@@ -832,6 +851,7 @@ function createComparisonWorker(item,data) {
   const fail=message=>{item.error=message;item.ready=false;worker.terminate();renderCompareMetrics();};
   worker.onerror=event=>{event.preventDefault();fail('计算失败：'+event.message);};
   worker.onmessage=({data:m})=>{
+    if(item.removed)return;
     if(m.type==='ready'){item.ready=true;if(uniform.ready&&uniform.roi){worker.postMessage({type:'analyze',id:uniform.id,roi:{...uniform.roi}});worker.postMessage({type:'profile',id:rowProfile.id,start:rowProfile.start,end:rowProfile.end});}return;}
     if(m.type==='error'){fail(m.message);return;}
     if(m.type==='result'&&m.id===uniform.id){item.metric=m;renderCompareMetrics();}
@@ -853,7 +873,7 @@ function addUniformImages(files) {
         let data;
         if(image.values)data=image.values.slice();
         else {const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);ctx.drawImage(image.source||image,0,0);const rgba=ctx.getImageData(0,0,width,height).data;data=new Float64Array(width*height);for(let i=0,j=0;i<data.length;i++,j+=4)data[i]=(rgba[j]*2126+rgba[j+1]*7152+rgba[j+2]*722)/10000;}
-        const index=uniformImages.length,item={file,width,height,visible:true,color:compareColors[index]||`hsl(${index*137.508%360} 65% 40%)`,worker:null,ready:false,metric:null,profile:null,error:''};
+        const index=nextUniformColor++,item={file,width,height,visible:true,color:compareColors[index]||`hsl(${index*137.508%360} 65% 40%)`,worker:null,ready:false,metric:null,profile:null,error:''};
         uniformImages.push(item);createComparisonWorker(item,data);renderUniformImages();renderCompareMetrics();
         if(!activeUniformImage){activeUniformImage=item;renderUniformImages();await loadUniformFile(file);}
       }catch(error){errors.push(`${file.name}：${error.message}`);}

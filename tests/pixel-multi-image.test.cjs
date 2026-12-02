@@ -31,6 +31,37 @@ async function run(){
   await context.addUniformImages([{name:'wrong-size.tif',w:2,h:2,values:[1,2,3,4]},a]);await settle();assert.equal(evaluate('uniformImages.length'),2);assert.ok(get('uniformImportStatus').textContent.includes('不一致'));
   await context.addUniformImages([{name:'C.tif',w:3,h:2,values:[3,6,9,9,12,15]}]);await settle();assert.equal(evaluate('uniformImages.length'),3);near(evaluate('uniformImages[2].metric.mean'),10.5);assert.deepEqual(Array.from(evaluate('uniformImages[2].profile.means')),[9,12,15]);
   assert.equal(evaluate('JSON.stringify(uniform.roi)'),'{"x0":1,"y0":0,"x1":2,"y1":1}');assert.equal(get('compareMetricRows').children.length,3);
+  // Check the complete worker-to-card and worker-to-table percentage paths.
+  await context.addUniformImages([{name:'percent-check.tif',w:3,h:2,values:[95,105,95,105,95,105]}]);await settle();
+  evaluate('fullUniformRegion();');await settle();
+  near(evaluate('uniformImages[3].metric.mean'),100);near(evaluate('uniformImages[3].metric.std'),5);
+  near(evaluate('uniformImages[3].metric.rsd'),.05);near(evaluate('uniformImages[3].metric.uniformity'),.95);
+  assert.equal(get('compareMetricRows').children[3].children[1].textContent,'95%');assert.equal(get('compareMetricRows').children[3].children[2].textContent,'5%');
+  await get('uniformImageList').children[3].children[2].onclick();await settle();
+  assert.equal(get('uniformU').textContent,'95%');assert.equal(get('uniformRsd').textContent,'5%');
+  await context.addUniformImages([{name:'near-zero-mean.tif',w:3,h:2,values:[-.999,1.001,-.999,1.001,-.999,1.001]}]);await settle();
+  const large=evaluate('uniformImages[4].metric');near(large.mean,.001);near(large.std,1);
+  assert.ok(Math.abs(large.rsd-1000)<1e-8);assert.ok(Math.abs(large.uniformity+999)<1e-8);
+  assert.ok(Math.abs(parseFloat(get('compareMetricRows').children[4].children[2].textContent)-100000)<1e-5);
+  evaluate('uniform.roi={x0:1,y0:0,x1:2,y1:1};requestUniformAnalysis();setProfileRows(1,1);');await settle();
+  const savedRoi=evaluate('JSON.stringify(uniform.roi)'),savedReference=evaluate('activeUniformImage.file.name');
+  const removedWorker=evaluate('uniformImages[0].worker'),lateReply=removedWorker.onmessage;
+  await get('uniformImageList').children[0].children[3].onclick();await settle();
+  assert.equal(evaluate('uniformImages.length'),4);assert.equal(removedWorker.stopped,true);assert.equal(evaluate('activeUniformImage.file.name'),savedReference);
+  assert.ok(!get('compareMetricRows').children.some(row=>row.children[0].textContent==='A.tif'));
+  assert.ok(!Array.from(evaluate('profileSeries()')).some(line=>line.name==='A.tif'));
+  lateReply({data:{type:'ready'}});assert.equal(evaluate('uniformImages.length'),4);
+  const reference=evaluate('activeUniformImage');await context.removeUniformImage(reference);await settle();
+  assert.equal(evaluate('uniformImages.length'),3);assert.notEqual(evaluate('activeUniformImage.file.name'),savedReference);
+  assert.equal(evaluate('JSON.stringify(uniform.roi)'),savedRoi);assert.equal(evaluate('rowProfile.start+":"+rowProfile.end'),'1:1');
+  await context.addUniformImages([a]);await settle();assert.equal(evaluate('uniformImages.length'),4);
+  const colors=Array.from(evaluate('uniformImages.map(item=>item.color)'));assert.equal(new Set(colors).size,colors.length);
+  while(evaluate('uniformImages.length')){await context.removeUniformImage(evaluate('uniformImages[0]'));await settle();}
+  assert.equal(evaluate('activeUniformImage'),null);assert.equal(evaluate('uniform.ready'),false);assert.equal(evaluate('profileSeries().length'),0);
+  assert.equal(get('uniformCanvas').hidden,true);assert.equal(get('rowProfileCanvas').hidden,true);assert.equal(get('uniformFields').disabled,true);assert.equal(get('compareMetricRows').children.length,0);assert.equal(get('uniformImageCount').textContent,'0 张');
+  await context.addUniformImages([{name:'new-size.tif',w:2,h:1,values:[.5,1.5]}]);await settle();assert.equal(evaluate('uniformImages.length'),1);assert.equal(evaluate('uniform.width'),2);assert.equal(evaluate('uniformImages[0].metric.n'),2);near(evaluate('uniformImages[0].metric.uniformity'),.5);
+  console.log('PASS: delete inactive/active/last image, terminate workers, suppress late replies, preserve selections, remove curve/table entries, re-add deleted files and start a different-size batch.');
+  console.log('PASS: mean=100, SD=5 renders RSD=5% and U=95% in both card and table; mean=0.001, SD=1 correctly yields RSD about 100000%.');
   console.log('PASS: plus-button append, multi-image worker results, shared ROI/rows, colored series selection, metric table, reference switching, dimension rejection and preserved selections.');
 }
 run().catch(error=>{console.error(error);process.exitCode=1;});

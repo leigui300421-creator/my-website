@@ -5,7 +5,7 @@ const visible=html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'').replace(/<s
 assert.ok(!/\?{2,}|\uFFFD/.test(visible),'No corrupted question-mark placeholders in page text');
 function node(hidden=false) {
   const classes=new Set(hidden?['hidden']:[]),attributes={};
-  return {value:'',textContent:'',handlers:{},style:{},classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},addEventListener(type,handler){this.handlers[type]=handler;},setAttribute:(k,v)=>{attributes[k]=v;},removeAttribute:k=>{delete attributes[k];},select(){this.selected=true;}};
+  return {value:'',textContent:'',handlers:{},style:{},replaceChildren(){},classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},addEventListener(type,handler){this.handlers[type]=handler;},setAttribute:(k,v)=>{attributes[k]=v;},removeAttribute:k=>{delete attributes[k];},select(){this.selected=true;}};
 }
 function login(storageValue=null,blocked=false) {
   const nodes={accessGate:node(),app:node(true),accessForm:node(),accessPassword:node(),accessError:node()},saved={};
