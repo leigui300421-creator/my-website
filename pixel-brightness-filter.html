@@ -188,6 +188,8 @@
     <div class="uniform-layout">
       <div class="card uniform-preview">
         <div class="actions selection-actions" role="group" aria-label="图片框选操作"><button id="selectMetricRoi" type="button" aria-pressed="true">指标计算</button><button id="selectProfileRows" type="button" aria-pressed="false">一维曲线</button></div>
+        <div class="actions"><button id="uniformColorToggle" type="button" aria-pressed="false" disabled>彩图显示</button><span class="library-hint" id="uniformDisplayStatus" role="status">仅改变预览配色，指标和曲线使用原始数据。</span></div>
+        <div id="uniformColorLegend" hidden><div id="uniformColorBar" class="colorbar" role="img" aria-label="伪彩颜色条：低值为紫蓝色，高值为红色"></div><div class="bar-labels"><span id="uniformColorMin"></span><span>原始值 · 伪彩映射</span><span id="uniformColorMax"></span></div></div>
         <p class="library-hint" id="selectionHint">当前操作：指标计算。拖动框选青色矩形，松开后更新指标。</p>
         <div class="viewer uniform-view" id="uniformView" tabindex="-1" aria-label="图片共享框选窗口，可选择指标计算或一维曲线操作">
           <canvas id="uniformCanvas" hidden aria-label="均匀度原图预览"></canvas><div class="empty" id="uniformEmpty"><strong>把图片拖到这里</strong>导入后可拖动框选，也可输入右侧像素坐标</div><div class="roi-box" id="uniformBox" hidden></div>
@@ -365,11 +367,24 @@ function averageRows(data,w,h,start,end) {
   for(let x=0;x<w;x++)if(!counts[x])means[x]=NaN;
   return {means,counts};
 }
+function colorizeValues(data,stops) {
+  let min=Infinity,max=-Infinity,valid=0;
+  for(const v of data)if(Number.isFinite(v)){min=Math.min(min,v);max=Math.max(max,v);valid++;}
+  const table=new Uint8ClampedArray(256*3),rgba=new Uint8ClampedArray(data.length*4);
+  for(let i=0;i<256;i++){const x=i/255*(stops.length-1),a=Math.min(stops.length-2,Math.floor(x)),t=x-a;for(let c=0;c<3;c++)table[i*3+c]=Math.round(stops[a][c]*(1-t)+stops[a+1][c]*t);}
+  const span=max-min;
+  for(let i=0;i<data.length;i++){const j=i*4,v=data[i];rgba[j+3]=255;if(!Number.isFinite(v))continue;
+    const t=max===min ? .5 : Number.isFinite(span)?(v-min)/span:(v/2-min/2)/(max/2-min/2),index=Math.round(Math.max(0,Math.min(1,t))*255)*3;
+    rgba[j]=table[index];rgba[j+1]=table[index+1];rgba[j+2]=table[index+2];
+  }
+  return {rgba,min:valid?min:null,max:valid?max:null,valid};
+}
 self.onmessage=({data:m})=>{
   try {
     if(m.type==='load'){width=m.width;height=m.height;values=new Float64Array(m.buffer);if(values.length!==width*height)throw new Error('像素数据尺寸不匹配。');self.postMessage({type:'ready'});}
     else if(m.type==='analyze'&&values)self.postMessage({type:'result',id:m.id,roi:m.roi,...analyzeRegion(values,width,height,m.roi)});
     else if(m.type==='profile'&&values) {const {means,counts}=averageRows(values,width,height,m.start,m.end);self.postMessage({type:'profile',id:m.id,start:m.start,end:m.end,buffer:means.buffer,countsBuffer:counts.buffer},[means.buffer,counts.buffer]);}
+    else if(m.type==='preview'&&values) {const result=colorizeValues(values,m.stops);self.postMessage({type:'preview',id:m.id,buffer:result.rgba.buffer,min:result.min,max:result.max,valid:result.valid},[result.rgba.buffer]);}
   }catch(error){self.postMessage({type:'error',request:m.type,id:m.id,message:error.message});}
 };
 </script>
@@ -626,6 +641,8 @@ window.addEventListener('pageshow',event=>{if(event.persisted)for(const p of pan
 'use strict';
 const uniform={width:0,height:0,roi:null,worker:null,ready:false,id:0,generation:0,drag:null};
 const rowProfile={id:0,start:0,end:0,result:null,bounds:null,drag:null};
+const uniformDisplay={color:false,id:0,source:null};
+const uniformColorStops=[[48,18,59],[65,69,171],[31,163,226],[36,222,167],[164,252,60],[239,205,58],[245,99,23],[180,4,38],[122,4,3]];
 const uniformImages=[];let activeUniformImage=null,uniformImportQueue=Promise.resolve();
 let nextUniformColor=0,uniformSelectionSnapshot=null;
 const compareColors=['#1686e8','#de462e','#16865a','#8b4cc4','#bd7700','#008b99','#d43d82','#596579'];
@@ -659,6 +676,7 @@ async function loadUniformFile(file) {
   const previousRoi=uniform.roi?{...uniform.roi}:uniformSelectionSnapshot?.roi||null,previousRows=uniform.roi?[rowProfile.start,rowProfile.end]:uniformSelectionSnapshot?.rows||[0,0],previousSize=uniform.roi?[uniform.width,uniform.height]:uniformSelectionSnapshot?.size||[0,0];
   uniformSelectionSnapshot=previousRoi?{roi:{...previousRoi},rows:[...previousRows],size:[...previousSize]}:null;
   const generation=++uniform.generation;uniform.id++;uniform.ready=false;uniform.drag=null;
+  uniformDisplay.id++;uniformDisplay.source=null;uq('uniformColorToggle').disabled=true;uq('uniformColorLegend').hidden=true;
   rowProfile.id++;rowProfile.result=null;uq('rowProfileFields').disabled=true;uq('rowBand').hidden=true;uq('rowProfileCanvas').hidden=true;uq('rowProfileStatus').textContent='正在读取图片…';uq('rowProfilePoint').textContent='';
   rowProfile.drag=null;
   uniform.worker?.terminate();uniform.worker=null;uniform.roi=null;uniform.width=uniform.height=0;
@@ -671,6 +689,7 @@ async function loadUniformFile(file) {
     if(!w||!h||w*h>40000000)throw new Error('单张图片最多支持 4000 万像素。');
     ucanvas.width=w;ucanvas.height=h;const ctx=ucanvas.getContext('2d',{willReadFrequently:true});
     ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);ctx.drawImage(image.source||image,0,0);
+    uniformDisplay.source=image.source||image;
     let data;
     if(image.values)data=image.values.slice();
     else {const rgba=ctx.getImageData(0,0,w,h).data;data=new Float64Array(w*h);for(let i=0,j=0;i<data.length;i++,j+=4)data[i]=(rgba[j]*2126+rgba[j+1]*7152+rgba[j+2]*722)/10000;}
@@ -679,10 +698,13 @@ async function loadUniformFile(file) {
     uview.style.aspectRatio=`${w} / ${h}`;uview.classList.add('has-image');uq('uniformEmpty').hidden=true;ucanvas.hidden=false;
     uq('uniformMeta').textContent=`${file.name} · ${w} × ${h}${image.note?' · '+image.note:' · 原始图像亮度'}`;
     const worker=new Worker(uniformURL);uniform.worker=worker;
-    const fail=message=>{if(generation!==uniform.generation)return;uniform.ready=false;uq('uniformFields').disabled=true;uq('rowProfileFields').disabled=true;uq('rowProfileStatus').textContent=message;worker.terminate();clearUniformMetrics(message);};
+    const fail=message=>{if(generation!==uniform.generation)return;uniform.ready=false;uq('uniformColorToggle').disabled=true;uq('uniformFields').disabled=true;uq('rowProfileFields').disabled=true;uq('rowProfileStatus').textContent=message;worker.terminate();clearUniformMetrics(message);};
     worker.onerror=event=>{event.preventDefault();fail('计算失败：'+event.message);};
     worker.onmessage=({data:m})=>{
       if(generation!==uniform.generation)return;
+      if(m.type==='ready'){uq('uniformColorToggle').disabled=false;updateUniformDisplay();}
+      if(m.type==='preview'){if(uniformDisplay.color&&m.id===uniformDisplay.id){ucanvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.buffer),w,h),0,0);uq('uniformColorLegend').hidden=false;uq('uniformColorMin').textContent=m.min===null?'无有效值':formatValue(m.min);uq('uniformColorMax').textContent=m.max===null?'无有效值':formatValue(m.max);uq('uniformDisplayStatus').textContent='伪彩图按本图原始值范围配色；切换参考图会重新映射，不改变计算数据。';}return;}
+      if(m.type==='error'&&m.request==='preview'){if(m.id===uniformDisplay.id){uniformDisplay.color=false;updateUniformDisplay();uq('uniformDisplayStatus').textContent='彩图显示失败：'+m.message;}return;}
       if(m.type==='ready'){uniform.ready=true;uq('uniformFields').disabled=false;if(previousRoi&&previousSize[0]===w&&previousSize[1]===h){uniform.roi=previousRoi;drawUniformRoi();requestUniformAnalysis();}else fullUniformRegion();uq('rowProfileFields').disabled=false;uq('rowStart').max=uq('rowEnd').max=h-1;setProfileRows(previousRoi&&previousSize[0]===w&&previousSize[1]===h?previousRows[0]:0,previousRoi&&previousSize[0]===w&&previousSize[1]===h?previousRows[1]:h-1);return;}
       if(m.type==='profile'){if(m.id===rowProfile.id){rowProfile.result={means:new Float64Array(m.buffer),counts:new Uint32Array(m.countsBuffer)};drawRowProfile();}return;}
       if(m.type==='error'&&m.request==='profile'){if(m.id===rowProfile.id)uq('rowProfileStatus').textContent=m.message;return;}
@@ -829,6 +851,7 @@ async function removeUniformImage(item) {
   if(wasActive)activeUniformImage=uniformImages[Math.min(index,uniformImages.length-1)]||null;
   if(!uniformImages.length){
     uniform.generation++;uniform.id++;uniform.ready=false;uniform.worker?.terminate();uniform.worker=null;uniform.roi=null;uniform.width=uniform.height=0;uniform.drag=null;uniformSelectionSnapshot=null;
+    uniformDisplay.id++;uniformDisplay.source=null;uq('uniformColorToggle').disabled=true;uq('uniformColorLegend').hidden=true;uq('uniformDisplayStatus').textContent='仅改变预览配色，指标和曲线使用原始数据。';
     rowProfile.drag=null;rowProfile.start=rowProfile.end=0;invalidateProfile('请增加图片后绘制曲线。');uq('rowStart').value=uq('rowEnd').value=0;
     clearUniformMetrics('图片列表已清空，请增加图片。');uq('uniformFields').disabled=true;uq('rowProfileFields').disabled=true;
     ucanvas.width=ucanvas.height=1;ucanvas.hidden=true;uq('uniformEmpty').hidden=false;uq('uniformBox').hidden=true;uview.classList.remove('has-image');uview.style.removeProperty('aspect-ratio');uq('uniformMeta').textContent='尚未导入图片。';
@@ -883,6 +906,15 @@ function addUniformImages(files) {
   return uniformImportQueue;
 }
 window.addEventListener('pagehide',()=>{for(const item of uniformImages){item.worker?.terminate();item.ready=false;}});
+function updateUniformDisplay() {
+  const button=uq('uniformColorToggle');button.textContent=uniformDisplay.color?'原图显示':'彩图显示';button.setAttribute('aria-pressed',String(uniformDisplay.color));
+  if(!uniformDisplay.source||!uniform.worker)return;
+  const id=++uniformDisplay.id;
+  if(uniformDisplay.color){uq('uniformDisplayStatus').textContent='正在生成伪彩图…';uniform.worker.postMessage({type:'preview',id,stops:uniformColorStops});}
+  else {const ctx=ucanvas.getContext('2d');ctx.fillStyle='#000';ctx.fillRect(0,0,uniform.width,uniform.height);ctx.drawImage(uniformDisplay.source,0,0);uq('uniformColorLegend').hidden=true;uq('uniformDisplayStatus').textContent='原图预览；指标和曲线使用原始数据。';}
+}
+uq('uniformColorToggle').onclick=()=>{if(!uniform.ready)return;uniformDisplay.color=!uniformDisplay.color;updateUniformDisplay();};
+uq('uniformColorBar').style.background=`linear-gradient(to right,${uniformColorStops.map(c=>`rgb(${c.join(',')})`).join(',')})`;
 </script>
 </body>
 </html>
