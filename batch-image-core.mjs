@@ -1,0 +1,187 @@
+export const operations = {
+  mean: '平均值',
+  weighted: '加权平均',
+  sum: '相加',
+  subtract: '相减',
+  divide: '相除',
+  multiply: '相乘',
+  absolute: '绝对差',
+  max: '最大值',
+  min: '最小值',
+  median: '中位数',
+  deviation: '标准差',
+};
+
+export const imageExtension = /\.(?:tiff?|png|jpe?g|bmp|webp|gif|avif|hei[cf]|apng)$/i;
+
+export function numericSuffix(path) {
+  const match = path.split('/').at(-1).replace(/\.[^.]+$/, '').match(/(?:^|[_\s])([+-]?\d+(?:\.\d+)?)$/);
+  return match ? Number(match[1]) : null;
+}
+
+export function compileSteps(steps, selection, reference, files) {
+  return steps.map(({ operation, input }, stepIndex) => {
+    const tokens = input.trim().split(/[，,、;；\s]+/).filter(Boolean);
+    const operands = tokens.flatMap(token => {
+      if (token === '全部') return selection.map(index => ({ file: index }));
+      if (token === '参考图') {
+        if (reference === null) throw new Error('请先在文件列表设置参考图。');
+        return [{ file: reference }];
+      }
+      const previous = token.match(/^步骤(\d+)$/);
+      if (previous || token === '上一步') {
+        const index = previous ? Number(previous[1]) - 1 : stepIndex - 1;
+        if (index < 0 || index >= stepIndex) throw new Error(`步骤 ${stepIndex + 1} 只能引用之前的步骤。`);
+        return [{ step: index }];
+      }
+      const range = token.match(/^(\d+)(?:[-–](\d+))?$/);
+      const from = Number(range?.[1]), to = Number(range?.[2] ?? range?.[1]);
+      if (!range || from < 1 || to < 1 || from > selection.length || to > selection.length) {
+        throw new Error(`步骤 ${stepIndex + 1} 的输入“${token}”无效，图片序号为 1–${selection.length}。`);
+      }
+      const direction = Math.sign(to - from) || 1;
+      return Array.from({ length: Math.abs(to - from) + 1 }, (_, i) => ({ file: selection[from - 1 + direction * i] }));
+    }).map(operand => ({ ...operand, weight: operand.file === undefined ? 1 : files[operand.file].weight }));
+    const minimum = ['subtract', 'divide', 'absolute'].includes(operation) ? 2 : 1;
+    if (!Object.hasOwn(operations, operation) || operands.length < minimum || (operation === 'absolute' && operands.length !== 2)) {
+      throw new Error(`步骤 ${stepIndex + 1} 的“${operations[operation]}”需要${operation === 'absolute' ? '恰好' : '至少'} ${minimum} 个输入。`);
+    }
+    if (operation === 'weighted' && (!operands.some(({ weight }) => weight > 0) ||
+      !Number.isFinite(operands.reduce((sum, { weight }) => sum + weight, 0)))) {
+      throw new Error(`步骤 ${stepIndex + 1} 的权重和必须是大于零的有限值。`);
+    }
+    return { operation, input, operands };
+  });
+}
+
+export function createReducer(operation, length, operandCount) {
+  const values = new Float64Array(length);
+  const counts = operation === 'mean' || operation === 'deviation' ? new Uint32Array(length) : null;
+  const extras = operation === 'deviation' || operation === 'weighted' ? new Float64Array(length) : null;
+  const zeros = operation === 'divide' ? new Uint8Array(length) : null;
+  let count = 0;
+
+  function add(data, weight) {
+    const first = count++ === 0;
+    if (operation === 'weighted' && weight === 0) return;
+    for (let i = 0; i < length; i++) {
+      const value = data[i];
+      const stored = values[i];
+      const finite = Number.isFinite(value);
+      switch (operation) {
+        case 'mean':
+          if (finite) { values[i] += value; counts[i]++; }
+          break;
+        case 'weighted':
+          if (finite) { values[i] += value * weight; extras[i] += weight; }
+          break;
+        case 'deviation':
+          if (finite) {
+            const delta = value - stored;
+            values[i] += delta / ++counts[i];
+            extras[i] += delta * (value - values[i]);
+          }
+          break;
+        case 'sum':
+          values[i] = finite ? stored + value : NaN;
+          break;
+        case 'max':
+        case 'min':
+          if (first) values[i] = finite ? value : NaN;
+          else if (finite && (!Number.isFinite(stored) || (operation === 'max' ? value > stored : value < stored))) values[i] = value;
+          break;
+        default:
+          if (zeros && !first && value === 0) zeros[i] = 1;
+          if (!finite) values[i] = NaN;
+          else if (first) values[i] = value;
+          else if (operation === 'subtract') values[i] = stored - value;
+          else if (operation === 'divide') values[i] = value === 0 ? NaN : stored / value;
+          else if (operation === 'multiply') values[i] = stored * value;
+          else values[i] = Math.abs(stored - value);
+      }
+    }
+  }
+
+  function finish() {
+    for (let i = 0; i < length; i++) {
+      if (operation === 'deviation') values[i] = Math.sqrt(Math.max(0, extras[i] / counts[i]));
+      if (operation === 'mean') values[i] /= counts[i];
+      if (operation === 'weighted') values[i] /= extras[i];
+      if (!Number.isFinite(values[i]) || !count || (count !== operandCount && ['absolute', 'subtract', 'divide'].includes(operation))) values[i] = NaN;
+    }
+    return { values, zeros };
+  }
+
+  return { add, finish };
+}
+
+function selectNth(data, length, index) {
+  let low = 0;
+  let high = length - 1;
+  while (low < high) {
+    const pivot = data[Math.floor((low + high) / 2)];
+    let left = low, right = high, cursor = low;
+    while (cursor <= right) {
+      if (data[cursor] < pivot) {
+        const value = data[left];
+        data[left++] = data[cursor];
+        data[cursor++] = value;
+      } else if (data[cursor] > pivot) {
+        const value = data[right];
+        data[right--] = data[cursor];
+        data[cursor] = value;
+      } else cursor++;
+    }
+    if (index < left) high = left - 1;
+    else if (index > right) low = right + 1;
+    else return pivot;
+  }
+  return data[index];
+}
+
+export function medianAt(samples, length) {
+  if (!length) return NaN;
+  const middle = Math.floor(length / 2);
+  const upper = selectNth(samples, length, middle);
+  if (length % 2) return upper;
+  let lower = samples[0];
+  for (let i = 1; i < middle; i++) lower = Math.max(lower, samples[i]);
+  return lower / 2 + upper / 2;
+}
+
+export function rasterStats({ width, height, channels, values, zeros }) {
+  let min = Infinity, max = -Infinity, valid = 0, invalidPixels = 0, zeroPixels = 0;
+  let mean = 0;
+  for (let pixel = 0; pixel < width * height; pixel++) {
+    let invalid = false, zero = false;
+    for (let c = 0; c < channels; c++) {
+      const index = pixel * channels + c;
+      zero ||= Boolean(zeros?.[index]);
+      const value = values[index];
+      if (!Number.isFinite(value)) { invalid = true; continue; }
+      min = Math.min(min, value);
+      max = Math.max(max, value);
+      valid++;
+      const delta = value - mean;
+      mean = Number.isFinite(delta) ? mean + delta / valid : mean * ((valid - 1) / valid) + value / valid;
+    }
+    invalidPixels += Number(invalid);
+    zeroPixels += Number(zero);
+  }
+  return { min: valid ? min : null, max: valid ? max : null, mean: valid ? mean : null, valid, invalidPixels, zeroPixels };
+}
+
+export function numpyBlob({ width, height, channels, values }) {
+  const shape = channels === 1 ? `${height}, ${width}` : `${height}, ${width}, ${channels}`;
+  const descriptor = `{'descr': '<f8', 'fortran_order': False, 'shape': (${shape}), }`;
+  const padding = (64 - ((10 + descriptor.length + 1) % 64)) % 64;
+  const encoded = new TextEncoder().encode(descriptor + ' '.repeat(padding) + '\n');
+  const header = new Uint8Array(10 + encoded.length);
+  header.set([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 1, 0]);
+  new DataView(header.buffer).setUint16(8, encoded.length, true);
+  header.set(encoded, 10);
+  if (new Uint8Array(Uint16Array.of(1).buffer)[0] === 1) return new Blob([header, values]);
+  const bytes = new DataView(new ArrayBuffer(values.byteLength));
+  for (let i = 0; i < values.length; i++) bytes.setFloat64(i * 8, values[i], true);
+  return new Blob([header, bytes.buffer]);
+}
