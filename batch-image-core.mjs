@@ -9,7 +9,9 @@ export const operations = {
   max: '最大值',
   min: '最小值',
   median: '中位数',
-  deviation: '标准差',
+  deviation: '总体标准差',
+  sampleDeviation: '样本标准差',
+  bin: '像素合并',
 };
 
 export const imageExtension = /\.(?:tiff?|png|jpe?g|bmp|webp|gif|avif|hei[cf]|apng)$/i;
@@ -19,8 +21,8 @@ export function numericSuffix(path) {
   return match ? Number(match[1]) : null;
 }
 
-export function compileSteps(steps, selection, reference, files) {
-  return steps.map(({ operation, input }, stepIndex) => {
+export function compileSteps(steps, selection, reference, files, groups = new Map()) {
+  return steps.map(({ operation, input, factor = '1', binMode = 'mean', keep = true }, stepIndex) => {
     const tokens = input.trim().split(/[，,、;；\s]+/).filter(Boolean);
     const operands = tokens.flatMap(token => {
       if (token === '全部') return selection.map(index => ({ file: index }));
@@ -34,30 +36,40 @@ export function compileSteps(steps, selection, reference, files) {
         if (index < 0 || index >= stepIndex) throw new Error(`步骤 ${stepIndex + 1} 只能引用之前的步骤。`);
         return [{ step: index }];
       }
-      const range = token.match(/^(\d+)(?:[-–](\d+))?$/);
+      const group = token.match(/^组(\d+)(?:[:：](.+))?$/);
+      const indices = group ? groups.get(Number(group[1])) : selection;
+      if (!indices?.length) throw new Error(`步骤 ${stepIndex + 1} 的输入“${token}”没有选中的图片。`);
+      if (group && !group[2]) return indices.map(index => ({ file: index }));
+      const range = (group ? group[2] : token).match(/^(\d+)(?:[-–](\d+))?$/);
       const from = Number(range?.[1]), to = Number(range?.[2] ?? range?.[1]);
-      if (!range || from < 1 || to < 1 || from > selection.length || to > selection.length) {
-        throw new Error(`步骤 ${stepIndex + 1} 的输入“${token}”无效，图片序号为 1–${selection.length}。`);
+      if (!range || from < 1 || to < 1 || from > indices.length || to > indices.length) {
+        throw new Error(`步骤 ${stepIndex + 1} 的输入“${token}”无效，图片序号为 1–${indices.length}。`);
       }
       const direction = Math.sign(to - from) || 1;
-      return Array.from({ length: Math.abs(to - from) + 1 }, (_, i) => ({ file: selection[from - 1 + direction * i] }));
+      return Array.from({ length: Math.abs(to - from) + 1 }, (_, i) => ({ file: indices[from - 1 + direction * i] }));
     }).map(operand => ({ ...operand, weight: operand.file === undefined ? 1 : files[operand.file].weight }));
-    const minimum = ['subtract', 'divide', 'absolute'].includes(operation) ? 2 : 1;
-    if (!Object.hasOwn(operations, operation) || operands.length < minimum || (operation === 'absolute' && operands.length !== 2)) {
-      throw new Error(`步骤 ${stepIndex + 1} 的“${operations[operation]}”需要${operation === 'absolute' ? '恰好' : '至少'} ${minimum} 个输入。`);
+    const minimum = ['subtract', 'divide', 'absolute', 'sampleDeviation'].includes(operation) ? 2 : 1;
+    const exact = operation === 'absolute' || operation === 'bin';
+    if (!Object.hasOwn(operations, operation) || operands.length < minimum || (exact && operands.length !== minimum)) {
+      throw new Error(`步骤 ${stepIndex + 1} 的“${operations[operation]}”需要${exact ? '恰好' : '至少'} ${minimum} 个输入。`);
     }
     if (operation === 'weighted' && (!operands.some(({ weight }) => weight > 0) ||
       !Number.isFinite(operands.reduce((sum, { weight }) => sum + weight, 0)))) {
       throw new Error(`步骤 ${stepIndex + 1} 的权重和必须是大于零的有限值。`);
     }
-    return { operation, input, operands };
+    const size = Number(factor);
+    if (!Number.isSafeInteger(size) || size < 1 || !['mean', 'sum'].includes(binMode)) {
+      throw new Error(`步骤 ${stepIndex + 1} 的合并因子 A 必须是正整数，并选择平均或求和。`);
+    }
+    return { operation, input, operands, factor: size, binMode, keep };
   });
 }
 
 export function createReducer(operation, length, operandCount) {
   const values = new Float64Array(length);
-  const counts = operation === 'mean' || operation === 'deviation' ? new Uint32Array(length) : null;
-  const extras = operation === 'deviation' || operation === 'weighted' ? new Float64Array(length) : null;
+  const deviation = operation === 'deviation' || operation === 'sampleDeviation';
+  const counts = operation === 'mean' || deviation ? new Uint32Array(length) : null;
+  const extras = deviation || operation === 'weighted' ? new Float64Array(length) : null;
   const zeros = operation === 'divide' ? new Uint8Array(length) : null;
   let count = 0;
 
@@ -76,6 +88,7 @@ export function createReducer(operation, length, operandCount) {
           if (finite) { values[i] += value * weight; extras[i] += weight; }
           break;
         case 'deviation':
+        case 'sampleDeviation':
           if (finite) {
             const delta = value - stored;
             values[i] += delta / ++counts[i];
@@ -104,7 +117,10 @@ export function createReducer(operation, length, operandCount) {
 
   function finish() {
     for (let i = 0; i < length; i++) {
-      if (operation === 'deviation') values[i] = Math.sqrt(Math.max(0, extras[i] / counts[i]));
+      if (deviation) {
+        const divisor = counts[i] - (operation === 'sampleDeviation' ? 1 : 0);
+        values[i] = divisor > 0 ? Math.sqrt(Math.max(0, extras[i] / divisor)) : NaN;
+      }
       if (operation === 'mean') values[i] /= counts[i];
       if (operation === 'weighted') values[i] /= extras[i];
       if (!Number.isFinite(values[i]) || !count || (count !== operandCount && ['absolute', 'subtract', 'divide'].includes(operation))) values[i] = NaN;
@@ -113,6 +129,39 @@ export function createReducer(operation, length, operandCount) {
   }
 
   return { add, finish };
+}
+
+export function binRaster(raster, factor, mode) {
+  if (factor === 1) return raster;
+  const { width: originalWidth, height: originalHeight, channels, values } = raster;
+  const width = Math.floor(originalWidth / factor);
+  const height = Math.floor(originalHeight / factor);
+  if (!width || !height) throw new Error(`合并因子 ${factor} 超出图片尺寸 ${originalWidth} × ${originalHeight}。`);
+  const extraWidth = originalWidth - width * factor;
+  const extraHeight = originalHeight - height * factor;
+  const left = Math.floor(extraWidth / 2);
+  const top = Math.floor(extraHeight / 2);
+  const binned = new Float64Array(width * height * channels);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      for (let c = 0; c < channels; c++) {
+        let total = 0, valid = 0;
+        for (let dy = 0; dy < factor; dy++) {
+          let index = ((top + y * factor + dy) * originalWidth + left + x * factor) * channels + c;
+          for (let dx = 0; dx < factor; dx++, index += channels) {
+            const value = values[index];
+            if (Number.isFinite(value)) { total += value; valid++; }
+          }
+        }
+        const value = mode === 'mean' ? total / valid : total;
+        binned[(y * width + x) * channels + c] = valid && Number.isFinite(value) ? value : NaN;
+      }
+    }
+  }
+  return {
+    width, height, channels, values: binned, transformed: true,
+    crop: { left, top, right: extraWidth - left, bottom: extraHeight - top },
+  };
 }
 
 function selectNth(data, length, index) {

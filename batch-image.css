@@ -80,6 +80,8 @@ button[aria-pressed="true"] { color: var(--accent); background: var(--soft-blue)
 .centered { justify-content: center; }
 .field-grid, .viewer-tools { display: grid; gap: 9px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .file-filters { margin-block: 13px 5px; }
+.group-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-top: 13px; }
+.empty-group { margin-top: 8px; }
 label { color: #445873; font-size: .77rem; font-weight: 650; }
 label > input:not([type="checkbox"]), label > select { margin-top: 5px; }
 input:not([type="checkbox"]), select {
@@ -116,6 +118,9 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .step-input { margin-top: 7px; display: flex; align-items: center; gap: 8px; }
 .step-input span { white-space: nowrap; }
 .step-input input { margin: 0 !important; }
+.step-settings { margin-top: 8px; display: flex; gap: 7px 12px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.step-binning { margin-top: 7px; }
+.step-detail { margin-top: 6px; }
 .run-actions { margin-top: 12px; }
 .run-actions .primary { flex: 1; }
 .notice { margin-top: 11px; border-radius: 7px; padding: 8px 10px; background: #edf5ff; color: #254d80; font-size: .8rem; overflow-wrap: anywhere; }
@@ -126,6 +131,7 @@ progress { display: block; width: 100%; height: 10px; margin-top: 5px; accent-co
 .view-switch { display: flex; gap: 3px; }
 .view-switch button { min-height: 30px; padding: 0 10px; font-size: .77rem; }
 .viewer-tools { grid-template-columns: 1.12fr 1fr 1fr; margin-bottom: 12px; }
+.result-picker { display: block; margin-bottom: 9px; }
 .display-error { margin-bottom: 8px; color: #a52331; font-size: .8rem; }
 .preview-stage {
   width: 100%;
@@ -166,6 +172,7 @@ progress { display: block; width: 100%; height: 10px; margin-top: 5px; accent-co
   .preview-stage { min-height: 280px; }
 }
 @media (max-width: 440px) {
+  .group-toolbar { grid-template-columns: minmax(0, 1fr); }
   .workspace { padding-block: 20px 34px; }
   .header-inner { min-height: 48px; }
   .panel { padding: 12px; }

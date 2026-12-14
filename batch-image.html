@@ -33,7 +33,7 @@
   <main class="shell workspace" id="workspace" hidden>
     <div class="page-title">
       <h1 tabindex="-1" id="app-title">批量图片处理</h1>
-      <p>对一组图像的同坐标像素进行运算，再预览和导出结果。</p>
+      <p>按文件夹管理图片，组合组内、跨组或已有步骤的运算结果。</p>
     </div>
 
     <div class="workspace-grid">
@@ -45,16 +45,24 @@
           </div>
           <div class="dropzone" id="dropzone">
             <div class="folder-icon" aria-hidden="true"></div>
-            <strong id="drop-title">拖入图片文件夹</strong>
+            <strong id="drop-title">拖入一个或多个图片文件夹</strong>
             <p id="drop-caption">TIFF、PNG、JPEG、BMP、WebP、GIF、AVIF、HEIF</p>
             <div class="actions centered">
-              <button class="primary" type="button" id="choose-folder">选择文件夹</button>
+              <button class="primary" type="button" id="choose-folder">添加文件夹</button>
               <button type="button" id="choose-files">选择图片</button>
             </div>
             <input id="folder-input" type="file" webkitdirectory multiple hidden>
             <input id="file-input" type="file" multiple accept=".tif,.tiff,.png,.apng,.jpg,.jpeg,.bmp,.webp,.gif,.avif,.heic,.heif" hidden>
           </div>
           <div id="file-controls" hidden>
+            <div class="group-toolbar">
+              <label>当前文件组<select id="group-select"></select></label>
+              <div class="actions">
+                <button class="small" id="clear-group" type="button">清空本组</button>
+                <button class="small" id="remove-group" type="button">移除此组</button>
+              </div>
+            </div>
+            <p class="quiet empty-group" id="empty-group" hidden>本组暂无图片。重新添加同名文件夹可继续使用本组。</p>
             <div class="field-grid file-filters">
               <label>排序
                 <select id="sort-order">
@@ -75,7 +83,7 @@
               <button type="button" class="text-button" id="reset-selection">重置选择</button>
             </div>
             <div class="file-list" id="file-list" role="group" aria-label="图片文件列表"></div>
-            <div class="pager">
+            <div class="pager" id="file-pager">
               <button type="button" id="files-prev" aria-label="文件列表上一页">‹</button>
               <span id="file-pagination"></span>
               <button type="button" id="files-next" aria-label="文件列表下一页">›</button>
@@ -96,7 +104,7 @@
             <h2 id="pipeline-title">运算步骤</h2>
             <button type="button" id="add-step" class="small">＋ 添加步骤</button>
           </div>
-          <p class="quiet instruction">输入按顺序填写。可用「全部」「上一步」「步骤1」「参考图」或已选序号（如 1-3），用逗号分隔。</p>
+          <p class="quiet instruction">用逗号分隔输入。「全部」取所有组已选图片，「组1」只取该组，「组2:1-3」取该组所选的前三张。「步骤1」「上一步」「参考图」也可直接引用。</p>
           <div id="steps" class="step-list"></div>
           <div id="pipeline-message" class="notice" role="status" hidden></div>
           <div id="running" class="progress-box" hidden>
@@ -119,6 +127,7 @@
               <button type="button" id="view-result" aria-pressed="true" disabled>结果</button>
             </div>
           </div>
+          <label class="result-picker" id="result-picker" hidden>步骤结果<select id="result-select"></select></label>
           <div class="viewer-tools">
             <label>显示模式
               <select id="display-mode">

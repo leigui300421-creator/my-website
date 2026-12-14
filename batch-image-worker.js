@@ -33,10 +33,8 @@ self.addEventListener('message', async ({ data: request }) => {
       self.postMessage({ type, raster, stats: core.rasterStats(raster) }, [raster.values.buffer]);
       return;
     }
-    const { raster, stages } = await runPipeline(core, files, steps, load, progress);
-    const stats = stages.at(-1).stats;
-    const { zeros, ...output } = raster;
-    self.postMessage({ type, raster: output, stats, stages }, [raster.values.buffer]);
+    const { outputs, stages } = await runPipeline(core, files, steps, load, progress);
+    self.postMessage({ type, outputs, stages }, outputs.map(({ raster }) => raster.values.buffer));
   } catch (error) {
     self.postMessage({ type: 'error', message: error.message || String(error) });
   }
@@ -50,32 +48,47 @@ function assertCompatible(expected, actual, name) {
 
 async function runPipeline(core, files, steps, load, progress) {
   const results = new Map();
+  const outputs = [];
   const stages = [];
   const lastUse = new Map();
   for (const [index, step] of steps.entries()) {
     for (const operand of step.operands) if (operand.step !== undefined) lastUse.set(operand.step, index);
   }
 
-  const get = async (operand, rows) => operand.file === undefined
+  const read = async (operand, rows) => operand.file === undefined
     ? cropResult(results.get(operand.step), rows)
     : load(operand.file, rows);
   const name = operand => operand.file === undefined ? `步骤 ${operand.step + 1}` : files[operand.file].path;
 
   for (let position = 0; position < steps.length;) {
     const step = steps[position];
+    const factor = step.factor ?? 1;
+    const get = async (operand, rows) => {
+      if (factor === 1) return read(operand, rows);
+      const input = await read(operand);
+      if (factor > Math.min(input.width, input.height)) {
+        throw new Error(`${name(operand)} 的尺寸为 ${input.width} × ${input.height}，无法按 ${factor} × ${factor} 合并。`);
+      }
+      return cropResult(core.binRaster(input, factor, step.binMode), rows);
+    };
     const first = await get(step.operands[0]);
     const group = [step];
     // Adjacent reductions with identical operands can share each decoded image.
-    while (position + group.length < steps.length && step.operation !== 'median') {
+    while (position + group.length < steps.length && step.operation !== 'median' && step.operation !== 'bin') {
       const next = steps[position + group.length];
-      if (next.operation === 'median' || next.operands.length !== step.operands.length || group.length >= 4 ||
+      if (next.operation === 'median' || next.operation === 'bin' ||
+          (next.factor ?? 1) !== factor || (factor > 1 && next.binMode !== step.binMode) ||
+          next.operands.length !== step.operands.length || group.length >= 4 ||
           (group.length + 1) * first.values.length * 20 > 120 * 1024 * 1024 ||
           !next.operands.every((operand, index) => operand.file === step.operands[index].file && operand.step === step.operands[index].step)) break;
       group.push(next);
     }
     const phase = group.length === 1 ? `步骤 ${position + 1} · ${core.operations[step.operation]}` : `步骤 ${position + 1}–${position + group.length} · 共用输入`;
     let computed;
-    if (step.operation === 'median') {
+    if (step.operation === 'bin') {
+      computed = [{ values: factor > 1 ? first.values : Float64Array.from(first.values), crop: first.crop }];
+      progress(phase, 1, 1);
+    } else if (step.operation === 'median') {
       computed = [{ values: await computeMedian(core, first, step.operands, get, name, progress, phase) }];
     } else {
       const reducers = group.map(item => core.createReducer(item.operation, first.values.length, item.operands.length));
@@ -86,7 +99,7 @@ async function runPipeline(core, files, steps, load, progress) {
       consume(first, 0);
       progress(phase, 1, step.operands.length);
       // Limit decompressed images in flight, preserving operand order for subtraction and division.
-      const concurrency = Math.max(1, Math.min(3, Math.floor(24 * 1024 * 1024 / first.values.byteLength)));
+      const concurrency = factor > 1 ? 1 : Math.max(1, Math.min(3, Math.floor(24 * 1024 * 1024 / first.values.byteLength)));
       for (let index = 1; index < step.operands.length; index += concurrency) {
         const rasters = await Promise.all(step.operands.slice(index, index + concurrency).map(operand => get(operand)));
         rasters.forEach((raster, offset) => consume(raster, index + offset));
@@ -95,18 +108,24 @@ async function runPipeline(core, files, steps, load, progress) {
       computed = reducers.map(reducer => reducer.finish());
     }
     const { width, height, channels } = first;
+    const transformed = factor > 1 || step.operands.some(operand => results.get(operand.step)?.transformed);
     for (const [offset, output] of computed.entries()) {
       const index = position + offset;
-      const result = { width, height, channels, bits: 64, format: 'Float64', ...output };
-      stages.push({ stats: core.rasterStats(result), operands: group[offset].operands.length });
-      if (lastUse.has(index) || index === steps.length - 1) results.set(index, result);
+      const result = { width, height, channels, bits: 64, format: 'Float64', transformed, ...output };
+      const stats = core.rasterStats(result);
+      stages.push({ stats, width, height, operands: group[offset].operands.length, crop: output.crop });
+      if (lastUse.has(index)) results.set(index, result);
+      if (group[offset].keep || index === steps.length - 1) {
+        const { zeros, ...raster } = result;
+        outputs.push({ index, raster, stats });
+      }
     }
     position += group.length;
     for (const [index, last] of lastUse) {
       if (last < position) { results.delete(index); lastUse.delete(index); }
     }
   }
-  return { raster: results.get(steps.length - 1), stages };
+  return { outputs, stages };
 }
 
 function cropResult(raster, rows) {

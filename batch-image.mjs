@@ -13,6 +13,9 @@ const number = value => {
 const count = value => value.toLocaleString('zh-CN');
 
 let files = [];
+const groups = new Map();
+let nextGroup = 1;
+let activeGroup = null;
 let selected = [];
 let reference = null;
 let listPage = 0;
@@ -20,11 +23,12 @@ let steps = [{ operation: 'mean', input: '全部' }];
 let job = null;
 let source = null;
 let result = null;
+let outputs = [];
 let view = 'result';
 let coordinate = null;
 let curveData = null;
 let dragStep = null;
-let ingestVersion = 0;
+let ingestQueue = Promise.resolve();
 
 function unlock(focus) {
   byId('gate').hidden = true;
@@ -79,11 +83,34 @@ function optionalNumber(id) {
   return value === '' ? null : Number(value);
 }
 
-function inputsForSelection() {
-  const order = byId('sort-order').value;
+const filterIds = ['sort-order', 'select-start', 'select-count', 'number-min', 'number-max', 'include-folders'];
+
+function defaultFilters(indices) {
+  return {
+    'sort-order': 'number', 'select-start': '1', 'select-count': '', 'number-min': '', 'number-max': '',
+    'include-folders': !indices.some(index => !files[index].nested),
+  };
+}
+
+function showGroupFilters() {
+  const filters = groups.get(activeGroup)?.filters;
+  if (!filters) return;
+  for (const id of filterIds) {
+    if (id === 'include-folders') byId(id).checked = filters[id];
+    else byId(id).value = filters[id];
+  }
+}
+
+function qualifiedPath(index) {
+  const entry = files[index];
+  return `组${entry.group}/${entry.path}`;
+}
+
+function inputsForSelection(group) {
+  const order = group.filters['sort-order'];
   const byNumber = order.startsWith('number');
   const direction = order.endsWith('desc') ? -1 : 1;
-  return files.map((_, index) => index).sort((a, b) => {
+  return [...group.indices].sort((a, b) => {
     const first = files[a], second = files[b];
     if (byNumber && first.suffix !== null && second.suffix !== null && first.suffix !== second.suffix) return (first.suffix - second.suffix) * direction;
     if (byNumber && (first.suffix === null) !== (second.suffix === null)) return first.suffix === null ? 1 : -1;
@@ -92,21 +119,24 @@ function inputsForSelection() {
 }
 
 function renderFiles() {
-  const ordered = inputsForSelection();
+  const group = groups.get(activeGroup);
+  const ordered = group ? inputsForSelection(group) : [];
   const start = Math.max(0, Math.floor(optionalNumber('select-start') ?? 1) - 1);
   const limit = optionalNumber('select-count');
   const minimum = optionalNumber('number-min');
   const maximum = optionalNumber('number-max');
   const scope = ordered.filter(index => byId('include-folders').checked || !files[index].nested);
   const scopeSet = new Set(scope);
-  selected = scope.filter(index => {
+  const localSelection = scope.filter(index => {
     const entry = files[index];
     if (!entry.checked) return false;
     if (minimum !== null && (entry.suffix === null || entry.suffix < minimum)) return false;
     if (maximum !== null && (entry.suffix === null || entry.suffix > maximum)) return false;
     return true;
   }).slice(start, limit === null ? undefined : start + Math.max(0, Math.floor(limit)));
-  const ranks = new Map(selected.map((index, rank) => [index, rank + 1]));
+  if (group) group.selected = localSelection;
+  selected = Array.from(groups.values()).flatMap(item => item.selected);
+  const ranks = new Map(localSelection.map((index, rank) => [index, rank + 1]));
   // Show subfolder files in the list so they can be previewed or picked as a reference.
   const rows = [...scope, ...ordered.filter(index => !scopeSet.has(index))];
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -154,11 +184,21 @@ function renderFiles() {
   byId('files-prev').disabled = listPage === 0;
   byId('files-next').disabled = listPage >= pages - 1;
   byId('selected-count').textContent = `${count(selected.length)} 张已选`;
-  byId('file-controls').hidden = files.length === 0;
+  byId('file-controls').hidden = !group;
+  byId('clear-group').disabled = !ordered.length;
+  byId('empty-group').hidden = !group || Boolean(ordered.length);
+  byId('file-pager').hidden = !ordered.length;
+  const groupSelect = byId('group-select');
+  groupSelect.replaceChildren(...Array.from(groups, ([id, item]) => {
+    const option = element('option', '', `组${id} · ${item.name}（${count(item.selected.length)} 张已选）`);
+    option.value = id;
+    return option;
+  }));
+  groupSelect.value = activeGroup ?? '';
   byId('file-pagination').textContent = `第 ${listPage + 1} / ${pages} 页`;
-  const nested = files.length - files.filter(entry => !entry.nested).length;
-  byId('file-meta').textContent = `共 ${count(files.length)} 张${nested ? `，含子目录 ${count(nested)} 张` : ''}`;
-  byId('reference-name').textContent = reference === null ? '未选择' : files[reference].path;
+  const nested = ordered.length - ordered.filter(index => !files[index].nested).length;
+  byId('file-meta').textContent = `本组 ${count(ordered.length)} 张${nested ? `，含子目录 ${count(nested)} 张` : ''}`;
+  byId('reference-name').textContent = reference === null ? '未选择' : qualifiedPath(reference);
   byId('clear-reference').hidden = reference === null;
   updateButtons();
 }
@@ -168,50 +208,66 @@ function refreshSelection() {
   clearCurve();
 }
 
-function loadFiles(entries, folderSelected) {
-  if (!entries.length) return;
-  if (job) cancelJob(false);
-  const roots = new Set(entries.map(entry => entry.path.split('/')[0]));
-  const oneRoot = roots.size === 1 && entries.every(entry => entry.path.includes('/'));
-  const folder = folderSelected || oneRoot;
-  const seen = new Set();
-  const images = [];
-  for (const entry of entries) {
-    if (!imageExtension.test(entry.path)) continue;
-    const path = folder ? entry.path.slice(entry.path.indexOf('/') + 1) : entry.path;
-    const key = `${path}\0${entry.file.size}\0${entry.file.lastModified}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    images.push({ file: entry.file, path, nested: path.includes('/'), suffix: numericSuffix(path), checked: true, weight: 1 });
+function activateGroup(id) {
+  activeGroup = id;
+  listPage = 0;
+  showGroupFilters();
+  refreshSelection();
+}
+
+function appendGroups(batches) {
+  let added = 0;
+  for (const { name, entries } of batches) {
+    const seen = new Set();
+    const images = [];
+    for (const { path, file } of entries) {
+      if (!imageExtension.test(path)) continue;
+      const key = `${path}\0${file.size}\0${file.lastModified}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      images.push({ file, path, nested: path.includes('/'), suffix: numericSuffix(path), checked: true, weight: 1 });
+    }
+    if (!images.length) continue;
+    const matchesEmptyGroup = group => group?.name === name && !group.indices.length;
+    const id = matchesEmptyGroup(groups.get(activeGroup)) ? activeGroup
+      : (Array.from(groups).find(([, group]) => matchesEmptyGroup(group))?.[0] ?? nextGroup++);
+    const indices = images.map((_, index) => files.length + index);
+    files = files.concat(images.map(image => ({ ...image, group: id })));
+    const filters = defaultFilters(indices);
+    const group = { name, indices, filters, selected: [] };
+    groups.set(id, group);
+    activateGroup(id);
+    added++;
   }
-  if (!images.length) {
+  if (!added) {
     showNotice('没有找到支持的图片文件。', true);
     return;
   }
-  files = images;
-  source = null;
-  result = null;
-  view = 'result';
-  reference = null;
-  listPage = 0;
-  coordinate = null;
-  byId('image-page').value = '1';
-  byId('drop-title').textContent = folder ? entries[0].path.split('/')[0] : '已导入图片';
-  byId('drop-caption').textContent = `${count(images.length)} 张图片 · ${number(images.reduce((bytes, entry) => bytes + entry.file.size, 0) / (1024 * 1024))} MiB`;
-  resetSelection();
-  showNotice();
-  renderViewer();
+  showNotice(`已导入 ${added} 组图片。`);
 }
 
 function resetSelection() {
-  byId('select-start').value = '1';
-  byId('select-count').value = '';
-  byId('number-min').value = '';
-  byId('number-max').value = '';
-  byId('include-folders').checked = !files.some(entry => !entry.nested);
-  files.forEach(entry => { entry.checked = true; });
-  listPage = 0;
-  refreshSelection();
+  const group = groups.get(activeGroup);
+  group.filters = defaultFilters(group.indices);
+  for (const index of group.indices) files[index].checked = true;
+  activateGroup(activeGroup);
+}
+
+function folderBatches(entries) {
+  const roots = new Map();
+  for (const { path, file } of entries) {
+    const separator = path.indexOf('/');
+    const root = separator === -1 ? '单独图片' : path.slice(0, separator);
+    if (!roots.has(root)) roots.set(root, []);
+    roots.get(root).push({ path: path.slice(separator + 1), file });
+  }
+  return Array.from(roots, ([name, entries]) => ({ name, entries }));
+}
+
+function enqueueImport(read) {
+  ingestQueue = ingestQueue.then(read).then(appendGroups).catch(error => {
+    showNotice(`读取文件夹失败：${error.message}`, true);
+  });
 }
 
 const dropzone = byId('dropzone');
@@ -236,33 +292,70 @@ dropzone.addEventListener('dragover', event => {
 dropzone.addEventListener('dragleave', event => {
   if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove('dragging');
 });
-dropzone.addEventListener('drop', async event => {
+dropzone.addEventListener('drop', event => {
   event.preventDefault();
   dropzone.classList.remove('dragging');
-  const version = ++ingestVersion;
   const entries = Array.from(event.dataTransfer.items, item => item.webkitGetAsEntry?.()).filter(Boolean);
   const fallback = Array.from(event.dataTransfer.files, file => ({ file, path: file.webkitRelativePath || file.name }));
-  try {
-    const result = entries.length ? (await Promise.all(entries.map(entry => walkEntry(entry)))).flat() : fallback;
-    if (version === ingestVersion) loadFiles(result, entries.length === 1 && entries[0].isDirectory);
-  } catch (error) {
-    if (version === ingestVersion) showNotice(`读取文件夹失败：${error.message}`, true);
-  }
+  if (!entries.length) { enqueueImport(() => folderBatches(fallback)); return; }
+  enqueueImport(async () => {
+    const batches = [];
+    const looseFiles = [];
+    for (const entry of entries) {
+      const list = await walkEntry(entry);
+      if (entry.isDirectory) batches.push(...folderBatches(list));
+      else looseFiles.push(...list);
+    }
+    return [...batches, ...folderBatches(looseFiles)];
+  });
 });
 [ ['choose-folder', 'folder-input'], ['choose-files', 'file-input'] ].forEach(([trigger, input]) => {
   byId(trigger).addEventListener('click', () => byId(input).click());
   byId(input).addEventListener('change', event => {
-    ingestVersion++;
-    loadFiles(Array.from(event.target.files, file => ({ file, path: file.webkitRelativePath || file.name })), input === 'folder-input');
+    const entries = Array.from(event.target.files, file => ({ file, path: file.webkitRelativePath || file.name }));
     event.target.value = '';
+    if (entries.length) enqueueImport(() => folderBatches(entries));
   });
 });
-for (const id of ['sort-order', 'select-start', 'select-count', 'number-min', 'number-max', 'include-folders']) {
+for (const id of filterIds) {
   byId(id).addEventListener('input', () => {
+    const control = byId(id);
+    groups.get(activeGroup).filters[id] = id === 'include-folders' ? control.checked : control.value;
     listPage = 0;
     refreshSelection();
   });
 }
+byId('group-select').addEventListener('change', event => activateGroup(Number(event.target.value)));
+function releaseGroupFiles(group) {
+  const removed = new Set(group.indices);
+  if (job && group.indices.some(index => job.inputs.has(index))) cancelJob(false);
+  if (removed.has(reference)) reference = null;
+  if (removed.has(source?.index)) {
+    source = null;
+    if (view === 'source') coordinate = null;
+  }
+  files = files.map((entry, index) => removed.has(index) ? null : entry);
+  group.indices = [];
+  group.selected = [];
+}
+
+byId('clear-group').addEventListener('click', () => {
+  const group = groups.get(activeGroup);
+  if (!group?.indices.length) return;
+  releaseGroupFiles(group);
+  activateGroup(activeGroup);
+  renderViewer();
+  byId('group-select').focus();
+  showNotice(`已清空组${activeGroup}的图片。`);
+});
+byId('remove-group').addEventListener('click', () => {
+  const group = groups.get(activeGroup);
+  if (!group) return;
+  releaseGroupFiles(group);
+  groups.delete(activeGroup);
+  activateGroup(groups.keys().next().value ?? null);
+  renderViewer();
+});
 byId('image-page').addEventListener('change', () => {
   source = null;
   clearCurve();
@@ -299,9 +392,10 @@ byId('weights-input').addEventListener('change', async event => {
     const weights = parseWeightCsv(await file.text());
     if (files !== importedFiles) return;
     const matches = new Map();
-    for (const entry of files) {
+    for (const [index, entry] of files.entries()) {
+      if (!entry) continue;
       const basename = entry.path.split('/').at(-1);
-      for (const key of new Set([basename, entry.path])) {
+      for (const key of new Set([basename, entry.path, qualifiedPath(index)])) {
         if (!matches.has(key)) matches.set(key, []);
         matches.get(key).push(entry);
       }
@@ -368,7 +462,6 @@ function renderSteps() {
       operation.append(option);
     }
     operation.value = step.operation;
-    operation.addEventListener('change', () => { step.operation = operation.value; });
     const up = button('上移步骤', '', '↑', () => moveStep(index, index - 1));
     const down = button('下移步骤', '', '↓', () => moveStep(index, index + 1));
     const remove = button('删除步骤', '', '×', () => { steps.splice(index, 1); renderSteps(); });
@@ -384,7 +477,63 @@ function renderSteps() {
     input.setAttribute('aria-label', `步骤 ${index + 1} 输入`);
     input.addEventListener('input', () => { step.input = input.value; });
     label.append(element('span', '', '输入'), input);
-    row.append(top, label);
+    const settings = element('div', 'step-settings');
+    const keepLabel = element('label', 'check');
+    const keep = element('input');
+    keep.type = 'checkbox';
+    keep.checked = step.keep ?? true;
+    keep.addEventListener('change', () => { step.keep = keep.checked; });
+    keepLabel.append(keep, ' 保留结果');
+    const binLabel = element('label', 'check');
+    const bin = element('input');
+    bin.type = 'checkbox';
+    bin.checked = step.binning ?? false;
+    binLabel.append(bin, ' 先合并每张输入');
+    settings.append(keepLabel, binLabel);
+    const binFields = element('div', 'field-grid step-binning');
+    const factorLabel = element('label', '', '合并因子 A（A × A）');
+    const factor = element('input');
+    factor.type = 'number';
+    factor.min = '1';
+    factor.step = '1';
+    factor.value = step.factor ?? '2';
+    factor.addEventListener('input', () => { step.factor = factor.value; });
+    factorLabel.append(factor);
+    const modeLabel = element('label', '', '块内计算');
+    const mode = element('select');
+    for (const [value, text] of [['mean', '平均'], ['sum', '求和']]) {
+      const option = element('option', '', text);
+      option.value = value;
+      mode.append(option);
+    }
+    mode.value = step.binMode ?? 'mean';
+    mode.addEventListener('change', () => { step.binMode = mode.value; });
+    modeLabel.append(mode);
+    binFields.append(factorLabel, modeLabel);
+    const details = element('p', 'quiet step-detail');
+    const updateSettings = () => {
+      const binOnly = step.operation === 'bin';
+      binLabel.hidden = binOnly;
+      binFields.hidden = !binOnly && !bin.checked;
+      const formula = step.operation === 'deviation' ? 'σ = √[Σ(xᵢ − μ)² / N]'
+        : step.operation === 'sampleDeviation' ? 's = √[Σ(xᵢ − μ)² / (N − 1)]' : '';
+      details.textContent = [
+        formula ? `${formula}。N 为该像素通道的有效样本数。` : '',
+        !binFields.hidden ? '不能整除时居中裁边。多出 1 像素时裁到右侧或下侧。' : '',
+      ].filter(Boolean).join(' ');
+      details.hidden = !details.textContent;
+    };
+    bin.addEventListener('change', () => { step.binning = bin.checked; updateSettings(); });
+    operation.addEventListener('change', () => {
+      step.operation = operation.value;
+      if (step.operation === 'bin' && step.input === '全部') {
+        step.input = index ? '上一步' : '1';
+        input.value = step.input;
+      }
+      updateSettings();
+    });
+    updateSettings();
+    row.append(top, label, settings, binFields, details);
     byId('steps').append(row);
   }
 }
@@ -396,7 +545,7 @@ byId('add-step').addEventListener('click', () => {
 });
 
 function updateButtons() {
-  byId('run').disabled = Boolean(job) || selected.length === 0;
+  byId('run').disabled = Boolean(job) || (selected.length === 0 && reference === null);
   byId('cancel').hidden = !job;
   byId('running').hidden = !job;
   byId('view-source').disabled = !source;
@@ -419,7 +568,10 @@ function startJob(type, payload, done) {
     return;
   }
   const worker = new Worker('./batch-image-worker.js', { name: 'batch-image' });
-  job = { worker, type };
+  const inputs = type === 'run' ? payload.steps.flatMap(step => step.operands
+    .filter(operand => operand.file !== undefined).map(operand => operand.file))
+    : type === 'curve' ? payload.indices : [payload.index];
+  job = { worker, inputs: new Set(inputs) };
   showNotice();
   byId('progress').removeAttribute('value');
   byId('progress-label').textContent = type === 'run' ? '正在准备运算…' : '正在读取图片…';
@@ -454,7 +606,7 @@ function startJob(type, payload, done) {
     showNotice('无法读取后台任务的数据。', true);
   };
   try {
-    worker.postMessage({ type, files: files.map(({ file, path }) => ({ file, path })), ...payload });
+    worker.postMessage({ type, files: files.map((entry, index) => entry && { file: entry.file, path: qualifiedPath(index) }), ...payload });
   } catch (error) {
     finish();
     throw error;
@@ -475,7 +627,7 @@ function previewFile(index) {
     const page = pageNumber();
     if (job) { showNotice('请等待当前任务结束，或先取消任务。'); return; }
     startJob('preview', { page, index }, data => {
-      source = { ...data, index, label: files[index].path };
+      source = { ...data, index, label: qualifiedPath(index) };
       view = 'source';
       renderFiles();
       renderViewer();
@@ -488,27 +640,48 @@ byId('run').addEventListener('click', () => {
     for (const id of ['select-start', 'select-count', 'number-min', 'number-max']) {
       if (!byId(id).validity.valid) throw new Error('请检查文件筛选范围。');
     }
-    const plan = compileSteps(steps, selected, reference, files);
+    const configured = steps.map(step => ({
+      ...step, factor: step.operation === 'bin' || step.binning ? step.factor ?? '2' : '1',
+    }));
+    const groupSelections = new Map(Array.from(groups, ([id, group]) => [id, group.selected]));
+    const plan = compileSteps(configured, selected, reference, files, groupSelections);
     const page = pageNumber();
     const start = performance.now();
     const record = {
-      version: 1,
+      version: 2,
       time: new Date().toISOString(),
       page: page + 1,
-      selected: selected.map(index => ({ path: files[index].path, weight: files[index].weight })),
-      reference: reference === null ? null : files[reference].path,
+      groups: Array.from(groups, ([id, group]) => ({ id, name: group.name })),
+      selected: selected.map(index => ({ path: qualifiedPath(index), weight: files[index].weight })),
+      reference: reference === null ? null : qualifiedPath(reference),
       steps: plan.map(step => ({
         operation: step.operation,
         input: step.input,
+        factor: step.factor,
+        binMode: step.binMode,
+        keep: step.keep,
         operands: step.operands.map(operand => operand.file === undefined
           ? { step: operand.step + 1, weight: operand.weight }
-          : { path: files[operand.file].path, weight: operand.weight }),
+          : { path: qualifiedPath(operand.file), weight: operand.weight }),
       })),
     };
     startJob('run', { page, steps: plan }, data => {
       const seconds = (performance.now() - start) / 1000;
-      result = { ...data, seconds, record: { ...record, elapsedSeconds: seconds, statistics: data.stages }, label: '运算结果' };
+      const task = { ...record, elapsedSeconds: seconds, statistics: data.stages };
+      outputs = data.outputs.map(output => ({
+        ...output, seconds, record: task, stages: data.stages,
+        label: `步骤 ${output.index + 1} · ${operations[plan[output.index].operation]}`,
+      }));
+      const resultSelect = byId('result-select');
+      resultSelect.replaceChildren(...outputs.map(output => {
+        const option = element('option', '', output.label);
+        option.value = output.index;
+        return option;
+      }));
+      result = outputs.at(-1);
+      resultSelect.value = result.index;
       view = 'result';
+      clearCurve();
       renderViewer();
     });
   } catch (error) { showNotice(error.message, true); }
@@ -590,13 +763,15 @@ function renderViewer() {
   const record = activeImage();
   byId('view-source').setAttribute('aria-pressed', String(view === 'source'));
   byId('view-result').setAttribute('aria-pressed', String(view === 'result'));
+  byId('result-picker').hidden = view !== 'result' || outputs.length < 2;
   byId('empty-preview').hidden = !!record;
   byId('preview').hidden = !record;
   byId('statistics').hidden = !record;
   byId('display-error').hidden = true;
   byId('download-preview').disabled = !record;
   byId('result-message').hidden = !record;
-  byId('curve-section').hidden = !record || !coordinate || coordinate.x >= record.raster.width || coordinate.y >= record.raster.height;
+  byId('curve-section').hidden = !record || record.raster.transformed || !coordinate ||
+    coordinate.x >= record.raster.width || coordinate.y >= record.raster.height;
   if (!record) {
     byId('preview-info').textContent = '请选择图片';
     byId('pixel-readout').textContent = '';
@@ -617,8 +792,10 @@ function renderViewer() {
   byId('stat-mean').textContent = number(stats.mean);
   byId('stat-invalid').textContent = count(stats.invalidPixels);
   const zeros = record.stages?.flatMap((stage, index) => stage.stats.zeroPixels ? [`步骤 ${index + 1} 有 ${count(stage.stats.zeroPixels)} 个除零像素`] : []) ?? [];
+  const crop = raster.crop;
+  const cropNote = crop ? `裁边（左 / 右 / 上 / 下） ${crop.left} / ${crop.right} / ${crop.top} / ${crop.bottom} 像素` : '';
   byId('result-message').textContent = view === 'result'
-    ? [`${record.stages.length} 步完成，用时 ${record.seconds.toFixed(2)} 秒`, ...zeros].join('。')
+    ? [`${record.stages.length} 步完成，用时 ${record.seconds.toFixed(2)} 秒`, cropNote, ...zeros].filter(Boolean).join('。')
     : [raster.format, raster.detail, raster.frames > 1 ? `页 / 帧 ${raster.page + 1} / ${raster.frames}` : null].filter(Boolean).join(' · ');
   showPixel();
   updateButtons();
@@ -626,6 +803,11 @@ function renderViewer() {
 
 byId('view-source').addEventListener('click', () => { view = 'source'; renderViewer(); });
 byId('view-result').addEventListener('click', () => { view = 'result'; renderViewer(); });
+byId('result-select').addEventListener('change', event => {
+  result = outputs.find(output => output.index === Number(event.target.value));
+  clearCurve();
+  renderViewer();
+});
 for (const id of ['display-mode', 'display-min', 'display-max']) byId(id).addEventListener('input', renderViewer);
 byId('preview').addEventListener('click', event => {
   const bounds = event.target.getBoundingClientRect(), { width, height } = activeImage().raster;
@@ -635,7 +817,7 @@ byId('preview').addEventListener('click', event => {
   };
   clearCurve();
   showPixel();
-  byId('curve-section').hidden = false;
+  byId('curve-section').hidden = Boolean(activeImage().raster.transformed);
   updateButtons();
 });
 
@@ -650,7 +832,7 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-byId('download-data').addEventListener('click', () => download(numpyBlob(result.raster), '批量图片处理.npy'));
+byId('download-data').addEventListener('click', () => download(numpyBlob(result.raster), `批量图片处理-步骤${result.index + 1}.npy`));
 byId('download-preview').addEventListener('click', () => {
   const record = activeImage();
   const { min, max } = displayRange(record);
@@ -658,7 +840,7 @@ byId('download-preview').addEventListener('click', () => {
   try {
     drawImage(canvas, record.raster, min, max, byId('display-mode').value, Infinity);
     canvas.toBlob(blob => {
-      if (blob) download(blob, '批量图片处理-预览.png');
+      if (blob) download(blob, `批量图片处理-${record.index !== undefined && record.record ? `步骤${record.index + 1}-` : ''}预览.png`);
       else showNotice('浏览器无法生成此尺寸的预览 PNG。', true);
     }, 'image/png');
   } catch (error) { showNotice(`生成 PNG 失败：${error.message}`, true); }
