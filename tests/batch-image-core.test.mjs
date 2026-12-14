@@ -103,13 +103,17 @@ test('exports Float64 TIFF bytes and ZIP entries without changing negative value
   assert.ok(Number.isNaN(pixels.getFloat64(8, true)));
   assert.equal(new DataView(header.buffer).getUint16(2, true), 42);
   const archive = createPairArchive();
-  await archive.append('result_1.tiff', [header, bytes]);
-  const zip = new DataView(await (await archive.finish()).arrayBuffer());
+  const entry = await archive.append('result_1.tiff', [header, bytes]);
+  const archiveBlob = await archive.finish();
+  const zip = new DataView(await archiveBlob.arrayBuffer());
   assert.equal(zip.getUint32(0, true), 0x04034b50);
   assert.equal(zip.getUint32(22, true), header.length + bytes.length);
   const eocd = zip.byteLength - 22;
   assert.equal(zip.getUint16(eocd + 10, true), 1);
   assert.equal(zip.getUint32(zip.getUint32(eocd + 16, true), true), 0x02014b50);
+  assert.equal(entry.name, 'result_1.tiff');
+  const reused = new Uint8Array(await archiveBlob.slice(entry.start, entry.end).arrayBuffer());
+  assert.deepEqual(reused, new Uint8Array(await new Blob([header, bytes]).arrayBuffer()));
 });
 
 test('bins centered blocks, crops odd remainders at the right or bottom, and preserves channels', () => {

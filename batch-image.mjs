@@ -222,7 +222,7 @@ function activateGroup(id) {
 
 function appendGroups(batches) {
   let added = 0;
-  for (const { name, entries } of batches) {
+  for (const { name, entries, targetGroup } of batches) {
     const seen = new Set();
     const images = [];
     for (const { path, file } of entries) {
@@ -234,8 +234,14 @@ function appendGroups(batches) {
     }
     if (!images.length) continue;
     const matchesEmptyGroup = group => group?.name === name && !group.indices.length;
-    const id = matchesEmptyGroup(groups.get(activeGroup)) ? activeGroup
-      : (Array.from(groups).find(([, group]) => matchesEmptyGroup(group))?.[0] ?? nextGroup++);
+    let id;
+    if (targetGroup !== undefined) {
+      if (matchesEmptyGroup(groups.get(targetGroup))) id = targetGroup;
+    } else {
+      id = matchesEmptyGroup(groups.get(activeGroup)) ? activeGroup
+        : Array.from(groups).find(([, group]) => matchesEmptyGroup(group))?.[0];
+    }
+    id ??= nextGroup++;
     const indices = images.map((_, index) => files.length + index);
     files = files.concat(images.map(image => ({ ...image, group: id })));
     const filters = defaultFilters(indices);
@@ -246,9 +252,10 @@ function appendGroups(batches) {
   }
   if (!added) {
     showNotice('没有找到支持的图片文件。', true);
-    return;
+    return null;
   }
   showNotice(`已导入 ${added} 组图片。`);
+  return activeGroup;
 }
 
 function resetSelection() {
@@ -598,6 +605,12 @@ function updateButtons() {
   byId('download-data').disabled = !result;
   byId('download-task').disabled = !result;
   byId('download-pair-zip').hidden = !result?.zip;
+  const reuse = byId('reuse-result');
+  const added = Boolean(groups.get(result?.inputGroup)?.indices.length);
+  reuse.hidden = !result || view !== 'result';
+  reuse.disabled = !result || Boolean(result.addingInputs) || added;
+  reuse.textContent = added ? `已加入组${result.inputGroup}`
+    : result?.pairCount ? '全部配对结果加入文件组' : '当前结果加入文件组';
 }
 
 function pageNumber() {
@@ -721,6 +734,7 @@ async function startPairJob(configured, page) {
     const sample = data.preview;
     setOutputs([{
       ...sample, stages: data.stages, seconds, zip: data.zip, saved: data.saved, pairCount: data.count,
+      archive: data.zip ?? data.archiveFile, archiveHandle: fileHandle, entries: data.entries,
       label: `序号 ${sample.key} · 首对预览`,
       record: { ...record, elapsedSeconds: seconds, previewStatistics: data.stages },
     }]);
@@ -932,6 +946,40 @@ function download(blob, name) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
+
+byId('reuse-result').addEventListener('click', async () => {
+  const output = result;
+  if (!output || groups.get(output.inputGroup)?.indices.length || output.addingInputs) return;
+  output.addingInputs = true;
+  updateButtons();
+  try {
+    let entries, name;
+    if (output.pairCount) {
+      name = '配对结果';
+      const archive = output.archive ?? await output.archiveHandle.getFile();
+      if (archive.size < output.entries.at(-1).end) throw new Error('结果 ZIP 不完整。');
+      entries = output.entries.map(({ name: path, start, end }) => ({
+        path,
+        file: new File([archive.slice(start, end)], path, { type: 'image/tiff' }),
+      }));
+    } else {
+      const { floatTiffParts } = await import('./batch-image-archive.mjs');
+      const path = `result_${output.index + 1}.tiff`;
+      name = `计算结果 · ${output.label}`;
+      entries = [{ path, file: new File(floatTiffParts(output.raster), path, { type: 'image/tiff' }) }];
+    }
+    const id = appendGroups([{ name, entries, targetGroup: output.inputGroup ?? null }]);
+    if (id !== null) {
+      output.inputGroup = id;
+      showNotice(`已将 ${count(entries.length)} 张结果图加入组${id}。按组计算时可输入「组${id}」。`);
+    }
+  } catch (error) {
+    showNotice(`无法将结果加入文件组：${error.message}`, true);
+  } finally {
+    output.addingInputs = false;
+    updateButtons();
+  }
+});
 
 byId('download-pair-zip').addEventListener('click', () => download(result.zip, '配对处理结果.zip'));
 byId('download-data').addEventListener('click', () => download(numpyBlob(result.raster),

@@ -92,8 +92,10 @@ export function createPairArchive(writable) {
       [30, 2, zip64Offset ? 12 : 0], [42, 4, zip64Offset ? max32 : offset],
     ]);
     const extra = zip64Offset ? zipRecord(12, 0x00080001, [[4, 8, offset]]) : new Uint8Array();
+    const start = offset + local.byteLength + filename.byteLength;
     directory.push([central, filename, extra]);
     await write([local, filename, ...chunks]);
+    return { name, start, end: start + size };
   }
 
   async function finish() {

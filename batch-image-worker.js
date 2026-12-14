@@ -49,6 +49,7 @@ async function exportPairs(core, { files, pairs, steps, fileHandle }, load, prog
   const { createPairArchive, floatTiffParts } = await import('./batch-image-archive.mjs');
   const writable = fileHandle ? await fileHandle.createWritable() : null;
   const archive = createPairArchive(writable);
+  const entries = [];
   let preview, previewStages;
   try {
     for (const [index, pair] of pairs.entries()) {
@@ -64,7 +65,7 @@ async function exportPairs(core, { files, pairs, steps, fileHandle }, load, prog
         const plan = core.bindPairSteps(steps, pair, files);
         const { outputs, stages } = await runPipeline(core, files, plan, read, () => {}, index === 0);
         const final = outputs[0];
-        await archive.append(`result_${pair.key}.tiff`, floatTiffParts(final.raster));
+        entries.push(await archive.append(`result_${pair.key}.tiff`, floatTiffParts(final.raster)));
         if (index === 0) {
           preview = { ...final, key: pair.key };
           previewStages = stages;
@@ -74,7 +75,9 @@ async function exportPairs(core, { files, pairs, steps, fileHandle }, load, prog
       }
     }
     progress('正在完成结果 ZIP', pairs.length, pairs.length);
-    return { preview, stages: previewStages, count: pairs.length, zip: await archive.finish(), saved: Boolean(writable) };
+    const zip = await archive.finish();
+    const archiveFile = writable ? await fileHandle.getFile().catch(() => null) : null;
+    return { preview, stages: previewStages, count: pairs.length, zip, archiveFile, entries, saved: Boolean(writable) };
   } catch (error) {
     if (writable) {
       try { await writable.abort(); } catch {}
