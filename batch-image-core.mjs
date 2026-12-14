@@ -21,6 +21,72 @@ export function numericSuffix(path) {
   return match ? Number(match[1]) : null;
 }
 
+function sequenceKey(path) {
+  const stem = path.split('/').at(-1).replace(/\.[^.]+$/, '');
+  const match = stem.match(/(?:^|[_\s])([+-]?\d+(?:\.\d+)?)$/) ?? stem.match(/(\d+(?:\.\d+)?)$/);
+  if (!match) return null;
+  const value = match[1];
+  const [integer, decimal = ''] = value.replace(/^[+-]/, '').split('.');
+  const whole = integer.replace(/^0+(?=\d)/, '');
+  const fraction = decimal.replace(/0+$/, '');
+  const negative = value.startsWith('-') && (whole !== '0' || fraction);
+  return (negative ? '-' : '') + whole + (fraction ? '.' + fraction : '');
+}
+
+export function matchImagePairs(left, right, files) {
+  function indexByKey(indices, side) {
+    if (!indices.length) throw new Error(`${side}没有选中的图片。`);
+    const keys = new Map();
+    for (const index of indices) {
+      const path = files[index].path;
+      const key = sequenceKey(path);
+      if (key === null) throw new Error(`${side}的“${path}”文件名末尾没有数字序号。`);
+      if (keys.has(key)) throw new Error(`${side}的序号 ${key} 重复：${files[keys.get(key)].path}、${path}。`);
+      keys.set(key, index);
+    }
+    return keys;
+  }
+  const leftKeys = indexByKey(left, '左组');
+  const rightKeys = indexByKey(right, '右组');
+  const missingRight = [...leftKeys.keys()].filter(key => !rightKeys.has(key));
+  const missingLeft = [...rightKeys.keys()].filter(key => !leftKeys.has(key));
+  if (missingRight.length || missingLeft.length) {
+    const countMissing = (keys, side) => keys.length
+      ? `${side}缺少 ${keys.length} 个序号（${keys.slice(0, 6).join('、')}${keys.length > 6 ? '等' : ''}）` : '';
+    throw new Error([countMissing(missingRight, '右组'), countMissing(missingLeft, '左组')].filter(Boolean).join('；') + '。');
+  }
+  return Array.from(leftKeys, ([key, index]) => ({ key, files: [index, rightKeys.get(key)] }));
+}
+
+export function compilePairSteps(steps) {
+  const local = steps.map(step => ({
+    ...step,
+    input: step.input.replace(/(^|[，,、;；\s])(左图|右图)(?=$|[，,、;；\s])/g, (_, prefix, side) => prefix + (side === '左图' ? '1' : '2')),
+    keep: false,
+  }));
+  return compileSteps(local, [0, 1], null, [{ weight: 1 }, { weight: 1 }])
+    .map((step, index) => ({ ...step, input: steps[index].input }));
+}
+
+export function bindPairSteps(steps, pair, files) {
+  return steps.map((step, index) => {
+    const operands = step.operands.map(operand => {
+      if (operand.file === undefined) return operand;
+      const file = pair.files[operand.file];
+      return { file, weight: files[file].weight };
+    });
+    if (step.operation === 'weighted' && !validWeightSum(operands)) {
+      throw new Error(`步骤 ${index + 1} 的权重和必须是大于零的有限值。`);
+    }
+    return { ...step, operands };
+  });
+}
+
+function validWeightSum(operands) {
+  const total = operands.reduce((sum, { weight }) => sum + weight, 0);
+  return total > 0 && Number.isFinite(total);
+}
+
 export function compileSteps(steps, selection, reference, files, groups = new Map()) {
   return steps.map(({ operation, input, factor = '1', binMode = 'mean', keep = true }, stepIndex) => {
     const tokens = input.trim().split(/[，,、;；\s]+/).filter(Boolean);
@@ -53,8 +119,7 @@ export function compileSteps(steps, selection, reference, files, groups = new Ma
     if (!Object.hasOwn(operations, operation) || operands.length < minimum || (exact && operands.length !== minimum)) {
       throw new Error(`步骤 ${stepIndex + 1} 的“${operations[operation]}”需要${exact ? '恰好' : '至少'} ${minimum} 个输入。`);
     }
-    if (operation === 'weighted' && (!operands.some(({ weight }) => weight > 0) ||
-      !Number.isFinite(operands.reduce((sum, { weight }) => sum + weight, 0)))) {
+    if (operation === 'weighted' && !validWeightSum(operands)) {
       throw new Error(`步骤 ${stepIndex + 1} 的权重和必须是大于零的有限值。`);
     }
     const size = Number(factor);

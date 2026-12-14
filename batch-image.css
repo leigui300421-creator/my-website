@@ -107,6 +107,9 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .reference-line { justify-content: flex-start; margin-top: 7px; color: var(--quiet); font-size: .8rem; }
 .reference-line strong { min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
 .instruction { margin: -4px 0 10px; }
+.mode-picker { display: block; margin-bottom: 13px; }
+#pair-controls { margin: -4px 0 15px; }
+.pair-detail { margin-top: 8px; }
 .step-list { display: grid; gap: 8px; }
 .step { padding: 8px; border: 1px solid var(--line); border-radius: 9px; background: #f8fafd; }
 .step.dragging { opacity: .6; }

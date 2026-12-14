@@ -1,4 +1,4 @@
-import { compileSteps, imageExtension, numericSuffix, numpyBlob, operations } from './batch-image-core.mjs';
+import { compilePairSteps, compileSteps, imageExtension, matchImagePairs, numericSuffix, numpyBlob, operations } from './batch-image-core.mjs';
 
 const byId = id => document.getElementById(id);
 const sessionKey = 'my-website:batch-image:unlocked';
@@ -19,7 +19,11 @@ let activeGroup = null;
 let selected = [];
 let reference = null;
 let listPage = 0;
-let steps = [{ operation: 'mean', input: '全部' }];
+const regularSteps = [{ operation: 'mean', input: '全部' }];
+const pairedSteps = [{ operation: 'subtract', input: '左图, 右图' }];
+let steps = regularSteps;
+const pairing = () => steps === pairedSteps;
+let choosingArchive = false;
 let job = null;
 let source = null;
 let result = null;
@@ -195,6 +199,7 @@ function renderFiles() {
     return option;
   }));
   groupSelect.value = activeGroup ?? '';
+  if (pairing()) renderPairGroups();
   byId('file-pagination').textContent = `第 ${listPage + 1} / ${pages} 页`;
   const nested = ordered.length - ordered.filter(index => !files[index].nested).length;
   byId('file-meta').textContent = `本组 ${count(ordered.length)} 张${nested ? `，含子目录 ${count(nested)} 张` : ''}`;
@@ -420,6 +425,42 @@ function moveStep(from, to) {
   byId('steps').children[to]?.querySelector('select')?.focus();
 }
 
+function renderPairGroups() {
+  const ids = [...groups.keys()].map(String);
+  const left = byId('pair-left');
+  const right = byId('pair-right');
+  const leftValue = ids.includes(left.value) ? left.value : ids[0];
+  const rightValue = ids.includes(right.value) ? right.value : ids.find(id => id !== leftValue);
+  for (const [select, value] of [[left, leftValue], [right, rightValue]]) {
+    const blank = element('option', '', '请选择文件组');
+    blank.value = '';
+    select.replaceChildren(blank, ...Array.from(groups, ([id, group]) => {
+      const option = element('option', '', `组${id} · ${group.name}（${count(group.selected.length)} 张已选）`);
+      option.value = id;
+      return option;
+    }));
+    select.value = value ?? '';
+  }
+}
+
+const defaultInstructions = byId('step-instruction').textContent;
+function changeCalculationMode() {
+  steps = byId('calculation-mode').value === 'paired' ? pairedSteps : regularSteps;
+  byId('pair-controls').hidden = !pairing();
+  byId('pair-save-option').hidden = typeof window.showSaveFilePicker !== 'function';
+  byId('step-instruction').textContent = pairing()
+    ? '输入「左图, 右图」按从左到右的顺序计算。也可引用本对的「上一步」或「步骤1」。'
+    : defaultInstructions;
+  byId('run-label').textContent = pairing() ? '开始配对计算' : '开始计算';
+  if (pairing()) renderPairGroups();
+  renderSteps();
+  updateButtons();
+}
+
+byId('calculation-mode').addEventListener('change', changeCalculationMode);
+byId('pair-left').addEventListener('change', updateButtons);
+byId('pair-right').addEventListener('change', updateButtons);
+
 function renderSteps() {
   byId('steps').replaceChildren();
   for (const [index, step] of steps.entries()) {
@@ -472,13 +513,14 @@ function renderSteps() {
     const label = element('label', 'step-input');
     const input = element('input');
     input.value = step.input;
-    input.placeholder = '例如 上一步, 参考图';
+    input.placeholder = pairing() ? '例如 左图, 右图' : '例如 上一步, 参考图';
     input.spellcheck = false;
     input.setAttribute('aria-label', `步骤 ${index + 1} 输入`);
     input.addEventListener('input', () => { step.input = input.value; });
     label.append(element('span', '', '输入'), input);
     const settings = element('div', 'step-settings');
     const keepLabel = element('label', 'check');
+    keepLabel.hidden = pairing();
     const keep = element('input');
     keep.type = 'checkbox';
     keep.checked = step.keep ?? true;
@@ -526,8 +568,8 @@ function renderSteps() {
     bin.addEventListener('change', () => { step.binning = bin.checked; updateSettings(); });
     operation.addEventListener('change', () => {
       step.operation = operation.value;
-      if (step.operation === 'bin' && step.input === '全部') {
-        step.input = index ? '上一步' : '1';
+      if (step.operation === 'bin' && ['全部', '左图, 右图'].includes(step.input)) {
+        step.input = index ? '上一步' : pairing() ? '左图' : '1';
         input.value = step.input;
       }
       updateSettings();
@@ -539,13 +581,15 @@ function renderSteps() {
 }
 
 byId('add-step').addEventListener('click', () => {
-  steps.push({ operation: reference === null ? 'mean' : 'subtract', input: reference === null ? '全部' : '上一步, 参考图' });
+  if (pairing()) steps.push({ operation: 'mean', input: '上一步' });
+  else steps.push({ operation: reference === null ? 'mean' : 'subtract', input: reference === null ? '全部' : '上一步, 参考图' });
   renderSteps();
   byId('steps').lastElementChild.querySelector('select').focus();
 });
 
 function updateButtons() {
-  byId('run').disabled = Boolean(job) || (selected.length === 0 && reference === null);
+  const hasInputs = pairing() ? byId('pair-left').value && byId('pair-right').value : selected.length || reference !== null;
+  byId('run').disabled = Boolean(job) || choosingArchive || !hasInputs;
   byId('cancel').hidden = !job;
   byId('running').hidden = !job;
   byId('view-source').disabled = !source;
@@ -553,6 +597,7 @@ function updateButtons() {
   byId('load-curve').disabled = Boolean(job) || !selected.length || !coordinate;
   byId('download-data').disabled = !result;
   byId('download-task').disabled = !result;
+  byId('download-pair-zip').hidden = !result?.zip;
 }
 
 function pageNumber() {
@@ -570,11 +615,12 @@ function startJob(type, payload, done) {
   const worker = new Worker('./batch-image-worker.js', { name: 'batch-image' });
   const inputs = type === 'run' ? payload.steps.flatMap(step => step.operands
     .filter(operand => operand.file !== undefined).map(operand => operand.file))
-    : type === 'curve' ? payload.indices : [payload.index];
+    : type === 'paired' ? payload.pairs.flatMap(pair => pair.files)
+      : type === 'curve' ? payload.indices : [payload.index];
   job = { worker, inputs: new Set(inputs) };
   showNotice();
   byId('progress').removeAttribute('value');
-  byId('progress-label').textContent = type === 'run' ? '正在准备运算…' : '正在读取图片…';
+  byId('progress-label').textContent = type === 'run' || type === 'paired' ? '正在准备运算…' : '正在读取图片…';
   updateButtons();
   const finish = () => {
     worker.terminate();
@@ -606,7 +652,7 @@ function startJob(type, payload, done) {
     showNotice('无法读取后台任务的数据。', true);
   };
   try {
-    worker.postMessage({ type, files: files.map((entry, index) => entry && { file: entry.file, path: qualifiedPath(index) }), ...payload });
+    worker.postMessage({ type, files: files.map((entry, index) => entry && { file: entry.file, path: qualifiedPath(index), weight: entry.weight }), ...payload });
   } catch (error) {
     finish();
     throw error;
@@ -635,7 +681,69 @@ function previewFile(index) {
   } catch (error) { showNotice(error.message, true); }
 }
 
-byId('run').addEventListener('click', () => {
+async function startPairJob(configured, page) {
+  const left = Number(byId('pair-left').value), right = Number(byId('pair-right').value);
+  if (left === right || !groups.has(left) || !groups.has(right)) throw new Error('请选择两个不同的文件组。');
+  const pairs = matchImagePairs(groups.get(left).selected, groups.get(right).selected, files);
+  const plan = compilePairSteps(configured);
+  const record = {
+    version: 2,
+    mode: 'paired',
+    time: new Date().toISOString(),
+    page: page + 1,
+    groups: [left, right].map(id => ({ id, name: groups.get(id).name })),
+    pairs: pairs.map(pair => ({
+      key: pair.key, files: pair.files.map(index => ({ path: qualifiedPath(index), weight: files[index].weight })),
+      output: `result_${pair.key}.tiff`,
+    })),
+    steps: plan,
+  };
+  let fileHandle;
+  if (byId('pair-save-disk').checked && typeof window.showSaveFilePicker === 'function') {
+    choosingArchive = true;
+    updateButtons();
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName: '配对处理结果.zip',
+        types: [{ description: 'ZIP 压缩包', accept: { 'application/zip': ['.zip'] } }],
+      });
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      throw error;
+    } finally {
+      choosingArchive = false;
+      updateButtons();
+    }
+  }
+  const start = performance.now();
+  startJob('paired', { page, pairs, steps: plan, fileHandle }, data => {
+    const seconds = (performance.now() - start) / 1000;
+    const sample = data.preview;
+    setOutputs([{
+      ...sample, stages: data.stages, seconds, zip: data.zip, saved: data.saved, pairCount: data.count,
+      label: `序号 ${sample.key} · 首对预览`,
+      record: { ...record, elapsedSeconds: seconds, previewStatistics: data.stages },
+    }]);
+    showNotice(data.saved ? `已将 ${data.count} 张结果图写入 ZIP。` : `已生成 ${data.count} 张结果图，可下载全部结果 ZIP。`);
+  });
+}
+
+function setOutputs(items) {
+  outputs = items;
+  const resultSelect = byId('result-select');
+  resultSelect.replaceChildren(...outputs.map(output => {
+    const option = element('option', '', output.label);
+    option.value = output.index;
+    return option;
+  }));
+  result = outputs.at(-1);
+  resultSelect.value = result.index;
+  view = 'result';
+  clearCurve();
+  renderViewer();
+}
+
+byId('run').addEventListener('click', async () => {
   try {
     for (const id of ['select-start', 'select-count', 'number-min', 'number-max']) {
       if (!byId(id).validity.valid) throw new Error('请检查文件筛选范围。');
@@ -643,9 +751,10 @@ byId('run').addEventListener('click', () => {
     const configured = steps.map(step => ({
       ...step, factor: step.operation === 'bin' || step.binning ? step.factor ?? '2' : '1',
     }));
+    const page = pageNumber();
+    if (pairing()) { await startPairJob(configured, page); return; }
     const groupSelections = new Map(Array.from(groups, ([id, group]) => [id, group.selected]));
     const plan = compileSteps(configured, selected, reference, files, groupSelections);
-    const page = pageNumber();
     const start = performance.now();
     const record = {
       version: 2,
@@ -668,21 +777,10 @@ byId('run').addEventListener('click', () => {
     startJob('run', { page, steps: plan }, data => {
       const seconds = (performance.now() - start) / 1000;
       const task = { ...record, elapsedSeconds: seconds, statistics: data.stages };
-      outputs = data.outputs.map(output => ({
+      setOutputs(data.outputs.map(output => ({
         ...output, seconds, record: task, stages: data.stages,
         label: `步骤 ${output.index + 1} · ${operations[plan[output.index].operation]}`,
-      }));
-      const resultSelect = byId('result-select');
-      resultSelect.replaceChildren(...outputs.map(output => {
-        const option = element('option', '', output.label);
-        option.value = output.index;
-        return option;
-      }));
-      result = outputs.at(-1);
-      resultSelect.value = result.index;
-      view = 'result';
-      clearCurve();
-      renderViewer();
+      })));
     });
   } catch (error) { showNotice(error.message, true); }
 });
@@ -770,7 +868,7 @@ function renderViewer() {
   byId('display-error').hidden = true;
   byId('download-preview').disabled = !record;
   byId('result-message').hidden = !record;
-  byId('curve-section').hidden = !record || record.raster.transformed || !coordinate ||
+  byId('curve-section').hidden = !record || record.pairCount || record.raster.transformed || !coordinate ||
     coordinate.x >= record.raster.width || coordinate.y >= record.raster.height;
   if (!record) {
     byId('preview-info').textContent = '请选择图片';
@@ -794,8 +892,11 @@ function renderViewer() {
   const zeros = record.stages?.flatMap((stage, index) => stage.stats.zeroPixels ? [`步骤 ${index + 1} 有 ${count(stage.stats.zeroPixels)} 个除零像素`] : []) ?? [];
   const crop = raster.crop;
   const cropNote = crop ? `裁边（左 / 右 / 上 / 下） ${crop.left} / ${crop.right} / ${crop.top} / ${crop.bottom} 像素` : '';
+  const resultNote = record.pairCount
+    ? `已处理 ${record.pairCount} 对，用时 ${record.seconds.toFixed(2)} 秒${record.saved ? '，已保存 ZIP' : ''}`
+    : `${record.stages?.length} 步完成，用时 ${record.seconds?.toFixed(2)} 秒`;
   byId('result-message').textContent = view === 'result'
-    ? [`${record.stages.length} 步完成，用时 ${record.seconds.toFixed(2)} 秒`, cropNote, ...zeros].filter(Boolean).join('。')
+    ? [resultNote, cropNote, ...zeros].filter(Boolean).join('。')
     : [raster.format, raster.detail, raster.frames > 1 ? `页 / 帧 ${raster.page + 1} / ${raster.frames}` : null].filter(Boolean).join(' · ');
   showPixel();
   updateButtons();
@@ -817,7 +918,7 @@ byId('preview').addEventListener('click', event => {
   };
   clearCurve();
   showPixel();
-  byId('curve-section').hidden = Boolean(activeImage().raster.transformed);
+  byId('curve-section').hidden = Boolean(activeImage().pairCount || activeImage().raster.transformed);
   updateButtons();
 });
 
@@ -832,7 +933,9 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-byId('download-data').addEventListener('click', () => download(numpyBlob(result.raster), `批量图片处理-步骤${result.index + 1}.npy`));
+byId('download-pair-zip').addEventListener('click', () => download(result.zip, '配对处理结果.zip'));
+byId('download-data').addEventListener('click', () => download(numpyBlob(result.raster),
+  result.pairCount ? `配对处理-序号${result.key}.npy` : `批量图片处理-步骤${result.index + 1}.npy`));
 byId('download-preview').addEventListener('click', () => {
   const record = activeImage();
   const { min, max } = displayRange(record);
@@ -940,5 +1043,5 @@ byId('download-curve').addEventListener('click', () => {
   download(new Blob(['\uFEFF', `file,sequence,${columns}\r\n`, rows.join('\r\n')], { type: 'text/csv;charset=utf-8' }), '像素序列.csv');
 });
 
-renderSteps();
+changeCalculationMode();
 renderFiles();

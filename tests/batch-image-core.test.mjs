@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { binRaster, compileSteps, createReducer, medianAt, numericSuffix, numpyBlob, rasterStats } from '../batch-image-core.mjs';
+import { binRaster, bindPairSteps, compilePairSteps, compileSteps, createReducer, matchImagePairs, medianAt, numericSuffix, numpyBlob, rasterStats } from '../batch-image-core.mjs';
+import { createPairArchive, floatTiffParts } from '../batch-image-archive.mjs';
 
 test('resolves numeric suffixes, file ranges, reference and earlier steps in operand order', () => {
   assert.equal(numericSuffix('folder/run_2.7205.tiff'), 2.7205);
@@ -69,6 +70,46 @@ test('population and sample standard deviations use the finite count at each pix
   }
   assert.deepEqual([...population.finish().values], [Math.sqrt(8 / 3), 2, 0, NaN]);
   assert.deepEqual([...sample.finish().values], [2, Math.sqrt(8), NaN, NaN]);
+});
+
+test('pairs selected files by their actual decimal sequence instead of their position', () => {
+  const files = ['run_002.50.tif', 'camera0001.png', 'take1.tiff', 'A_2.5.png', 'nested/A_2.500.jpg', 'plain.png']
+    .map(path => ({ path, weight: 1 }));
+  assert.deepEqual(matchImagePairs([0, 1], [2, 3], files), [
+    { key: '2.5', files: [0, 3] }, { key: '1', files: [1, 2] },
+  ]);
+  assert.throws(() => matchImagePairs([0, 1], [2], files), /右组缺少 1 个序号（2.5）/);
+  assert.throws(() => matchImagePairs([0, 1], [2, 3, 4], files), /右组的序号 2.5 重复/);
+  assert.throws(() => matchImagePairs([5], [2], files), /没有数字序号/);
+});
+
+test('binds left and right inputs separately for each pair and keeps the last output', () => {
+  const plan = compilePairSteps([
+    { operation: 'subtract', input: '右图, 左图' },
+    { operation: 'divide', input: '上一步，左图' },
+  ]);
+  assert.ok(plan.every(step => step.keep === false));
+  const bound = bindPairSteps(plan, { key: '1', files: [3, 7] }, Array.from({ length: 8 }, (_, weight) => ({ weight })));
+  assert.deepEqual(bound[0].operands, [{ file: 7, weight: 7 }, { file: 3, weight: 3 }]);
+  assert.deepEqual(bound[1].operands, [{ step: 0, weight: 1 }, { file: 3, weight: 3 }]);
+  assert.deepEqual(plan[0].operands.map(operand => operand.file), [1, 0]);
+});
+
+test('exports Float64 TIFF bytes and ZIP entries without changing negative values or NaN', async () => {
+  const image = { width: 2, height: 1, channels: 1, values: Float64Array.of(-0.125, NaN) };
+  const [header, bytes] = floatTiffParts(image);
+  const pixels = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assert.equal(pixels.getFloat64(0, true), -0.125);
+  assert.ok(Number.isNaN(pixels.getFloat64(8, true)));
+  assert.equal(new DataView(header.buffer).getUint16(2, true), 42);
+  const archive = createPairArchive();
+  await archive.append('result_1.tiff', [header, bytes]);
+  const zip = new DataView(await (await archive.finish()).arrayBuffer());
+  assert.equal(zip.getUint32(0, true), 0x04034b50);
+  assert.equal(zip.getUint32(22, true), header.length + bytes.length);
+  const eocd = zip.byteLength - 22;
+  assert.equal(zip.getUint16(eocd + 10, true), 1);
+  assert.equal(zip.getUint32(zip.getUint32(eocd + 16, true), true), 0x02014b50);
 });
 
 test('bins centered blocks, crops odd remainders at the right or bottom, and preserves channels', () => {

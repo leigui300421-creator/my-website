@@ -33,6 +33,11 @@ self.addEventListener('message', async ({ data: request }) => {
       self.postMessage({ type, raster, stats: core.rasterStats(raster) }, [raster.values.buffer]);
       return;
     }
+    if (type === 'paired') {
+      const data = await exportPairs(core, request, load, progress);
+      self.postMessage({ type, ...data }, [data.preview.raster.values.buffer]);
+      return;
+    }
     const { outputs, stages } = await runPipeline(core, files, steps, load, progress);
     self.postMessage({ type, outputs, stages }, outputs.map(({ raster }) => raster.values.buffer));
   } catch (error) {
@@ -40,13 +45,51 @@ self.addEventListener('message', async ({ data: request }) => {
   }
 });
 
+async function exportPairs(core, { files, pairs, steps, fileHandle }, load, progress) {
+  const { createPairArchive, floatTiffParts } = await import('./batch-image-archive.mjs');
+  const writable = fileHandle ? await fileHandle.createWritable() : null;
+  const archive = createPairArchive(writable);
+  let preview, previewStages;
+  try {
+    for (const [index, pair] of pairs.entries()) {
+      progress(`正在处理序号 ${pair.key}`, index, pairs.length);
+      const decoded = new Map();
+      const read = async (file, rows) => {
+        if (decoded.has(file)) return cropResult(decoded.get(file), rows);
+        const raster = await load(file, rows);
+        if (!rows && raster.values.byteLength <= 32 * 1024 * 1024) decoded.set(file, raster);
+        return raster;
+      };
+      try {
+        const plan = core.bindPairSteps(steps, pair, files);
+        const { outputs, stages } = await runPipeline(core, files, plan, read, () => {}, index === 0);
+        const final = outputs[0];
+        await archive.append(`result_${pair.key}.tiff`, floatTiffParts(final.raster));
+        if (index === 0) {
+          preview = { ...final, key: pair.key };
+          previewStages = stages;
+        }
+      } catch (error) {
+        throw new Error(`序号 ${pair.key}：${error.message}`);
+      }
+    }
+    progress('正在完成结果 ZIP', pairs.length, pairs.length);
+    return { preview, stages: previewStages, count: pairs.length, zip: await archive.finish(), saved: Boolean(writable) };
+  } catch (error) {
+    if (writable) {
+      try { await writable.abort(); } catch {}
+    }
+    throw error;
+  }
+}
+
 function assertCompatible(expected, actual, name) {
   if (expected.width !== actual.width || expected.height !== actual.height || expected.channels !== actual.channels) {
     throw new Error(`${name} 的尺寸或通道与当前步骤不一致（${actual.width} × ${actual.height}，${actual.channels} 通道；预期 ${expected.width} × ${expected.height}，${expected.channels} 通道）。`);
   }
 }
 
-async function runPipeline(core, files, steps, load, progress) {
+async function runPipeline(core, files, steps, load, progress, measureStats = true) {
   const results = new Map();
   const outputs = [];
   const stages = [];
@@ -112,7 +155,7 @@ async function runPipeline(core, files, steps, load, progress) {
     for (const [offset, output] of computed.entries()) {
       const index = position + offset;
       const result = { width, height, channels, bits: 64, format: 'Float64', transformed, ...output };
-      const stats = core.rasterStats(result);
+      const stats = measureStats ? core.rasterStats(result) : null;
       stages.push({ stats, width, height, operands: group[offset].operands.length, crop: output.crop });
       if (lastUse.has(index)) results.set(index, result);
       if (group[offset].keep || index === steps.length - 1) {
